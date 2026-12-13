@@ -41,6 +41,7 @@ domain 邏輯只依賴 `sovra-ports` 的 trait；具體實作是 adapter，只�
 | `AgentAdapter` | Claude Code、Codex | Ollama、自寫 bot |
 | `CredentialProvider` | GitHub App | 其他 Git 平台 |
 | `BackupTarget` | 本機檔案 | Google Drive |
+| `MediaRelay` | （待技術驗證） | 自架 SFU（str0m／LiveKit）、Cloudflare 託管 SFU 與 TURN（ADR-0012） |
 
 行為以 BDD 定義：先在 `features/` 寫 Gherkin 情境，再實作。
 
@@ -175,6 +176,8 @@ GitHub 端必須開分支保護，平台不是唯一的關卡。
 4. 多 agent 工作流：結論卡、任務合約、租約認領、task broker、自動化分層
 5. 多角色
 6. 遠端 MCP、團隊付費方案
+
+通話與會議（ADR-0012）：一對一語音、視訊排在第 2 期之後；多人會議（SFU＋SFrame）另成一期，先做技術驗證。
 
 ## 14. 收費與上市
 
