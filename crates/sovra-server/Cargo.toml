@@ -6,8 +6,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-sovra-protocol = { path = "../sovra-protocol" }
-sovra-queue = { path = "../sovra-queue" }
-sovra-sequencer = { path = "../sovra-sequencer" }
-# Planned: axum, tokio (WebSocket gateway), rusqlite (two databases: metadata
-# with Litestream, queue without backup). Added when phase 1 starts.
+axum = "0.8"
+rusqlite = { version = "0.37", features = ["bundled"] }
+same-file = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
