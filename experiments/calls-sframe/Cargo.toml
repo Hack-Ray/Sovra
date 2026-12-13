@@ -1,0 +1,17 @@
+[package]
+name = "sovra-calls-sframe-experiment"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sframe = { version = "=2.0.0", default-features = false, features = ["rust-crypto"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+getrandom = { version = "0.4", features = ["wasm_js"] }
