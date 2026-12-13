@@ -1,15 +1,54 @@
 # language: zh-TW
 功能: 每個群組每個 epoch 只接受一個 commit
-  為了讓所有成員的群組狀態一致
-  伺服器的 sequencer 對每個群組的 epoch 做 compare-and-set
+  接受 commit 時一併更新群組名單，寄件時由伺服器查詢收件裝置
 
-  場景: 同一個 epoch 的第二個 commit 被拒絕
-    假如 群組 "G" 目前在 epoch 0
-    當 裝置 "A" 送出在 epoch 0 做的 commit
-    而且 裝置 "B" 送出在 epoch 0 做的 commit
-    那麼 裝置 "A" 的 commit 被接受，群組進入 epoch 1
-    而且 裝置 "B" 收到衝突回應，內容是目前 epoch 為 1
+  場景大綱: 同一個 epoch 的第二個 commit 被拒絕
+    假如使用 <後端> sequencer
+    而且群組 "G" 目前在 epoch 0
+    當裝置 "A" 送出在 epoch 0 做的 commit
+    而且裝置 "B" 送出在 epoch 0 做的 commit
+    那麼裝置 "A" 的 commit 被接受，群組進入 epoch 1
+    而且裝置 "B" 收到衝突回應，內容是目前 epoch 為 1
+    當裝置 "B" 送出在 epoch 1 做的 commit
+    那麼裝置 "B" 的 commit 被接受，群組進入 epoch 2
 
-  場景: 不存在的群組
-    當 裝置 "A" 對群組 "X" 送出 commit
-    那麼 回應為「群組不存在」
+    例子:
+      | 後端   |
+      | 記憶體 |
+      | SQLite |
+
+  場景大綱: 不存在的群組
+    假如使用 <後端> sequencer
+    當裝置 "A" 對群組 "X" 送出 commit
+    那麼回應為「群組不存在」
+
+    例子:
+      | 後端   |
+      | 記憶體 |
+      | SQLite |
+
+  場景大綱: 接受 commit 後只有群組成員可以寄件
+    假如使用 <後端> sequencer
+    而且群組 "G" 目前在 epoch 0
+    當裝置 "A" 送出移除 "B" 並加入 "C" 的 commit
+    那麼裝置 "A" 的 commit 被接受，群組進入 epoch 1
+    而且裝置 "B" 無法寄件
+    而且裝置 "C" 的收件名單為 "A" 與 "C"
+
+    例子:
+      | 後端   |
+      | 記憶體 |
+      | SQLite |
+
+  場景大綱: 超過群組名單上限不會推進 epoch
+    假如使用 <後端> sequencer
+    而且群組 "G" 目前在 epoch 0
+    當裝置 "A" 送出增加第三個成員的 commit
+    那麼該 commit 超過群組名單上限
+    當裝置 "B" 送出在 epoch 0 做的 commit
+    那麼裝置 "B" 的 commit 被接受，群組進入 epoch 1
+
+    例子:
+      | 後端   |
+      | 記憶體 |
+      | SQLite |

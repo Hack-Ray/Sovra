@@ -12,6 +12,8 @@ sovra-ports = { path = "../../crates/sovra-ports" }
 cucumber = "0.22"
 sovra-protocol = { path = "../../crates/sovra-protocol" }
 sovra-sequencer = { path = "../../crates/sovra-sequencer" }
+sovra-sequencer-sqlite = { path = "../../crates/sovra-sequencer-sqlite" }
+rusqlite = { version = "0.37", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 
 [[test]]
