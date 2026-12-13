@@ -24,3 +24,16 @@ Sovra 是一個隱私優先的協作通訊平台：成員在討論串裡討論�
 - 群組加密：MLS（RFC 9420，OpenMLS；瀏覽器端編譯成 WASM）
 - 前端：Web（PWA），Cloudflare Pages
 - 附件暫存：Cloudflare R2
+
+## 啟動開發伺服器
+
+指定監聽位址與兩個獨立的 SQLite 檔案。首次啟動會初始化兩個檔案並啟用 WAL。資料庫的上層目錄必須已存在。
+
+```sh
+SOVRA_LISTEN_ADDR=127.0.0.1:8080 \
+SOVRA_METADATA_DB=./metadata.sqlite3 \
+SOVRA_QUEUE_DB=./queue.sqlite3 \
+cargo run -p sovra-server
+```
+
+以 `curl -i http://127.0.0.1:8080/healthz` 檢查服務是否回傳 HTTP 200。佇列資料庫不納入備份。
