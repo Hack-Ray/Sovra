@@ -1,0 +1,36 @@
+# ADR-0011：以 Ports & Adapters 預留擴充點，以 BDD 定義行為
+
+- 狀態：採用（2026-12-13）
+
+## 背景
+作者要求架構設計時盡早在可抽象化的位置抽象化，提供未來新功能的接口，維持高內聚、低耦合，並以 BDD 為目標。已知會有第二種實作的地方：傳輸（WebSocket → WebTransport）、冷儲存（R2／本機）、推播（Web Push → 原生推播）、agent（Claude Code、Codex、Ollama）、憑證（GitHub App → 其他平台）、備份目的地（本機、Google Drive）、時間（測試需要假時鐘）。
+
+## 決定
+
+### 分層與相依方向
+```
+sovra-protocol   型別（無 IO）
+      ↑
+sovra-ports      擴充點 trait（無 IO）
+      ↑
+domain crates    sovra-queue、sovra-sequencer…（純邏輯，只依賴 ports）
+      ↑
+adapter crates   ws、webtransport、sqlite、r2、webpush、github-app…
+      ↑
+binaries         sovra-server、sovra-bridge（composition root，唯一組裝 adapter 的地方）
+```
+- 內層 crate 不得依賴外層；由 Cargo 相依關係強制（domain crate 的 Cargo.toml 不得出現 adapter 或 IO 套件）。
+- 每個 crate 只負責一件事（高內聚）；跨 crate 只透過 ports 溝通（低耦合）。
+
+### 什麼時候建立 port
+只在「已規劃第二種實作」或「測試需要替身」的地方建立 port（YAGNI）。目前的 ports：`Transport`／`Connection`、`ColdStorage`、`PushProvider`、`LeaseStore`、`Clock`、`AgentAdapter`、`CredentialProvider`、`BackupTarget`。queue 與 sequencer 自己的 trait 留在各自 crate。
+
+### BDD
+- 每個使用者可見行為與每條 invariant 先寫成 Gherkin 情境，放在 `features/`，再實作。
+- issue 的驗收條件以 Given／When／Then 撰寫；PR 必須讓對應情境通過。
+- 步驟定義使用 cucumber-rs；domain 層的情境用 in-memory adapter 與假時鐘跑，不碰網路或磁碟。
+- 對應 engineering-workflow：CHALLENGE 階段產出情境，BUILD 前固定。
+
+## 後果
+- 新增傳輸、推播或 agent 時只寫 adapter，不改 domain。
+- 多一層間接；以「只在擴充點建 port」控制複雜度。

@@ -16,6 +16,13 @@
 
 違反任一條的變更不得合併，即使測試全過。
 
+## 設計原則（ADR-0011）
+
+- **Ports & Adapters**：domain crate 只依賴 `sovra-protocol` 與 `sovra-ports`；IO 與第三方服務一律寫成 adapter，只在 `sovra-server`／`sovra-bridge` 組裝。domain crate 的 Cargo.toml 不得出現 tokio、axum、rusqlite、HTTP client 等 IO 套件。
+- **高內聚、低耦合**：一個 crate 只負責一件事；跨 crate 只透過 ports 的 trait 溝通，不直接引用其他 crate 的內部型別。
+- **擴充點**：已知會有第二種實作的地方（傳輸、冷儲存、推播、agent、憑證、備份、時間）一律經 port；新功能加 adapter，不改 domain。沒有第二種實作也不需替身的地方不要建 port。
+- **BDD**：先在 `features/` 寫 Gherkin 情境（繁體中文），再實作；PR 必須讓對應情境通過。domain 情境用 in-memory adapter 與假時鐘執行。
+
 ## 開發流程
 
 - 依 engineering-workflow：SPEC → CHALLENGE → BUILD → BREAK → VERIFY → DELIVER；加密、佇列、sequencer、權限相關變更一律走 Strict。
@@ -37,10 +44,12 @@ cargo clippy --workspace -- -D warnings
 ```
 crates/
   sovra-protocol   共用型別：ID、Epoch、信封、任務合約
+  sovra-ports      擴充點 trait：Transport、ColdStorage、PushProvider、LeaseStore、Clock、AgentAdapter、CredentialProvider、BackupTarget
   sovra-queue      佇列抽象：每群組有序紀錄 + 每裝置游標
   sovra-sequencer  每群組 epoch compare-and-set
   sovra-server     單一伺服器執行檔（gateway + router + 上述模組）
   sovra-bridge     使用者端 bridge／執行器 CLI
+features/          BDD 情境（Gherkin，繁體中文）
 ```
 
 目前只有介面與型別；實作依 ARCHITECTURE.md 第 13 節分期進行。

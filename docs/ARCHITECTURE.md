@@ -27,6 +27,23 @@
 | bridge | 使用者電腦 | 以 agent 自己的 MLS 成員身分加入被授權的群組，呼叫本機 agent（官方 CLI／SDK），提供本機 MCP |
 | 執行器 | 成員常駐電腦或群組自租主機 | bridge 的一種，接任務合約並執行 |
 
+### 擴充點（Ports & Adapters，ADR-0011）
+
+domain 邏輯只依賴 `sovra-ports` 的 trait；具體實作是 adapter，只在 `sovra-server`／`sovra-bridge` 組裝。新功能加 adapter，不改 domain。
+
+| Port | 現在的 adapter | 規劃中的 adapter |
+| --- | --- | --- |
+| `Transport`／`Connection` | WebSocket | WebTransport（HTTP/3），失敗自動退回 WebSocket |
+| `ColdStorage` | 本機目錄（開發） | R2 |
+| `PushProvider` | Web Push（VAPID） | 原生 App 推播 |
+| `LeaseStore` | SQLite | 分片儲存 |
+| `Clock` | 系統時鐘 | 測試用假時鐘 |
+| `AgentAdapter` | Claude Code、Codex | Ollama、自寫 bot |
+| `CredentialProvider` | GitHub App | 其他 Git 平台 |
+| `BackupTarget` | 本機檔案 | Google Drive |
+
+行為以 BDD 定義：先在 `features/` 寫 Gherkin 情境，再實作。
+
 ## 3. 身分
 
 - **帳號**：登入（passkey）、已登記裝置、訂閱與付款、已購數位商品（所有角色共用）。
