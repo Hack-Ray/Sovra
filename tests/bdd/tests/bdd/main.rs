@@ -1,5 +1,5 @@
 mod device_directory;
-mod offline_queue;
+mod queue_sqlite;
 mod sequencer;
 
 use std::{ffi::OsStr, path::Path};
@@ -13,6 +13,7 @@ async fn main() {
         "sequencer.feature",
         "offline_queue.feature",
         "device_directory.feature",
+        "queue_sqlite.feature",
     ] {
         assert!(features.join(file).is_file(), "missing BDD feature: {file}");
     }
@@ -20,7 +21,7 @@ async fn main() {
     let result = sequencer::ScenarioWorld::cucumber()
         .fail_on_skipped()
         .with_cli(cli::Opts::<_, _, _, cli::Empty>::default())
-        .filter_run(features, |feature, rule, scenario| {
+        .filter_run(&features, |feature, rule, scenario| {
             let file = feature.path.as_deref().and_then(Path::file_name);
             match file.and_then(OsStr::to_str) {
                 Some(
@@ -40,7 +41,8 @@ async fn main() {
                         );
                         false
                     } else {
-                        true
+                        // Non-pending offline_queue scenarios run in the SQLite queue world below.
+                        file != "offline_queue.feature"
                     }
                 }
                 _ => false,
@@ -50,4 +52,23 @@ async fn main() {
 
     assert!(!result.execution_has_failed(), "BDD execution failed");
     assert!(result.passed_steps() > 0, "BDD executed no steps");
+
+    let result = queue_sqlite::QueueWorld::cucumber()
+        .fail_on_skipped()
+        .with_cli(cli::Opts::<_, _, _, cli::Empty>::default())
+        .filter_run(&features, |feature, _, scenario| {
+            let file = feature
+                .path
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str);
+            matches!(file, Some("offline_queue.feature" | "queue_sqlite.feature"))
+                && !scenario.tags.iter().any(|tag| tag == "pending")
+        })
+        .await;
+    assert!(!result.execution_has_failed(), "SQLite queue BDD failed");
+    assert!(
+        result.passed_steps() > 0,
+        "SQLite queue BDD executed no steps"
+    );
 }

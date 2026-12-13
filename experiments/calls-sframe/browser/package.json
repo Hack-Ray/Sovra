@@ -1,0 +1,6 @@
+{
+  "name": "sovra-calls-sframe-browser-experiment",
+  "private": true,
+  "scripts": { "test": "node test-p2p.mjs" },
+  "devDependencies": { "playwright": "1.62.1" }
+}
