@@ -1,0 +1,14 @@
+[package]
+name = "sovra-sequencer-sqlite"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+sovra-protocol = { path = "../sovra-protocol" }
+sovra-sequencer = { path = "../sovra-sequencer" }
+
+[dev-dependencies]
+tempfile = "3"
