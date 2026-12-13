@@ -10,6 +10,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sovra-ports"
+version = "0.0.0"
+dependencies = [
+ "sovra-protocol",
+]
+
+[[package]]
 name = "sovra-protocol"
 version = "0.0.0"
 
