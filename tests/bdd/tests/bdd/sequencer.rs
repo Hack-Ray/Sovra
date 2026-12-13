@@ -6,13 +6,13 @@ use sovra_protocol::{DeviceId, Epoch, GroupId};
 use sovra_sequencer::{
     CommitError, InMemorySequencer, Leaf, LeafKind, MembershipChange, MembershipLimits, Sequencer,
 };
-use sovra_sequencer_sqlite::SqliteSequencer;
+use sovra_sequencer_sqlite::{provision_registered_leaf, SqliteSequencer, REGISTRY_SCHEMA, SCHEMA};
 
 #[derive(cucumber::World, Default)]
 pub struct ScenarioWorld {
     sequencer: Option<Box<dyn Sequencer>>,
     group: Option<GroupId>,
-    commits: BTreeMap<char, Result<Epoch, CommitError>>,
+    commits: BTreeMap<(char, Epoch), Result<Epoch, CommitError>>,
 }
 
 impl std::fmt::Debug for ScenarioWorld {
@@ -58,14 +58,17 @@ fn select_backend(world: &mut ScenarioWorld, backend: String) {
         leaves: 2,
         executors: 1,
     };
+    let registered = [leaf('A'), leaf('B'), leaf('C')];
     let sequencer: Box<dyn Sequencer> = if backend == "SQLite" {
         let connection = Connection::open_in_memory().unwrap();
-        connection
-            .execute_batch(sovra_sequencer_sqlite::SCHEMA)
-            .unwrap();
-        Box::new(SqliteSequencer::new(connection, limits))
+        connection.execute_batch(SCHEMA).unwrap();
+        connection.execute_batch(REGISTRY_SCHEMA).unwrap();
+        for leaf in registered {
+            provision_registered_leaf(&connection, leaf).unwrap();
+        }
+        Box::new(SqliteSequencer::new(connection, limits).unwrap())
     } else {
-        Box::new(InMemorySequencer::new(limits))
+        Box::new(InMemorySequencer::new(limits, registered))
     };
     world.sequencer = Some(sequencer);
 }
@@ -75,7 +78,7 @@ fn create_group(world: &mut ScenarioWorld, alias: char) {
     let group = group_id(alias);
     world
         .backend()
-        .create_group(group, &[leaf('A'), leaf('B')])
+        .create_group(group, device_id('A'), &[device_id('A'), device_id('B')])
         .unwrap();
     world.group = Some(group);
 }
@@ -89,7 +92,10 @@ fn send_commit(world: &mut ScenarioWorld, device: char, epoch: u64) {
         device_id(device),
         MembershipChange::default(),
     );
-    world.commits.insert(device, result);
+    assert!(world
+        .commits
+        .insert((device, Epoch(epoch)), result)
+        .is_none());
 }
 
 #[when(regex = r#"^裝置 "([A-Z])" 對群組 "([A-Z])" 送出 commit$"#)]
@@ -100,18 +106,21 @@ fn send_to_unknown_group(world: &mut ScenarioWorld, device: char, alias: char) {
         device_id(device),
         MembershipChange::default(),
     );
-    assert!(world.commits.insert(device, result).is_none());
+    assert!(world.commits.insert((device, Epoch(0)), result).is_none());
 }
 
 #[then(regex = r#"^裝置 "([A-Z])" 的 commit 被接受，群組進入 epoch (\d+)$"#)]
 fn accepted(world: &mut ScenarioWorld, device: char, epoch: u64) {
-    assert_eq!(world.commits.get(&device), Some(&Ok(Epoch(epoch))));
+    assert_eq!(
+        world.commits.get(&(device, Epoch(epoch - 1))),
+        Some(&Ok(Epoch(epoch)))
+    );
 }
 
 #[then(regex = r#"^裝置 "([A-Z])" 收到衝突回應，內容是目前 epoch 為 (\d+)$"#)]
 fn conflict(world: &mut ScenarioWorld, device: char, epoch: u64) {
     assert_eq!(
-        world.commits.get(&device),
+        world.commits.get(&(device, Epoch(0))),
         Some(&Err(CommitError::Conflict {
             current: Epoch(epoch)
         }))
@@ -135,11 +144,11 @@ fn replace_leaf(world: &mut ScenarioWorld, device: char, removed: char, added: c
         Epoch(0),
         device_id(device),
         MembershipChange {
-            add: &[leaf(added)],
+            add: &[device_id(added)],
             remove: &[device_id(removed)],
         },
     );
-    assert!(world.commits.insert(device, result).is_none());
+    assert!(world.commits.insert((device, Epoch(0)), result).is_none());
 }
 
 #[then(regex = r#"^裝置 "([A-Z])" 無法寄件$"#)]
@@ -151,12 +160,12 @@ fn non_member(world: &mut ScenarioWorld, device: char) {
     );
 }
 
-#[then(regex = r#"^裝置 "([A-Z])" 的收件名單為 "([A-Z])" 與 "([A-Z])"$"#)]
-fn recipients(world: &mut ScenarioWorld, device: char, first: char, second: char) {
+#[then(regex = r#"^裝置 "([A-Z])" 的收件名單只有 "([A-Z])"$"#)]
+fn recipients(world: &mut ScenarioWorld, device: char, recipient: char) {
     let group = world.group();
     assert_eq!(
         world.backend().recipients(group, device_id(device)),
-        Ok(vec![device_id(first), device_id(second)])
+        Ok(vec![device_id(recipient)])
     );
 }
 
@@ -168,17 +177,25 @@ fn exceed_limit(world: &mut ScenarioWorld, device: char) {
         Epoch(0),
         device_id(device),
         MembershipChange {
-            add: &[leaf('C')],
+            add: &[device_id('C')],
             remove: &[],
         },
     );
-    assert!(world.commits.insert(device, result).is_none());
+    assert!(world.commits.insert((device, Epoch(0)), result).is_none());
 }
 
 #[then("該 commit 超過群組名單上限")]
 fn over_limit(world: &mut ScenarioWorld) {
     assert_eq!(
-        world.commits.get(&'A'),
+        world.commits.get(&('A', Epoch(0))),
         Some(&Err(CommitError::LeafLimitExceeded))
+    );
+}
+
+#[then(regex = r#"^裝置 "([A-Z])" 的 commit 因為新裝置尚未註冊而被拒$"#)]
+fn unregistered(world: &mut ScenarioWorld, device: char) {
+    assert_eq!(
+        world.commits.get(&(device, Epoch(0))),
+        Some(&Err(CommitError::UnregisteredLeaf))
     );
 }

@@ -6,6 +6,21 @@ use sovra_sequencer::{
 
 /// Applied by the server to its metadata database.
 pub const SCHEMA: &str = include_str!("../migrations/002_sequencer.sql");
+pub const REGISTRY_SCHEMA: &str = include_str!("../migrations/003_registered_leaves.sql");
+
+/// Trusted registration code provisions an approved device through its own
+/// metadata connection. The wire sequencer exposes no registration method.
+pub fn provision_registered_leaf(connection: &Connection, leaf: Leaf) -> Result<(), CommitError> {
+    let inserted = storage(connection.execute(
+        "INSERT INTO sequencer_registered_leaves (device_id, executor) VALUES (?1, ?2)
+         ON CONFLICT (device_id) DO NOTHING",
+        params![leaf.device.0.to_be_bytes(), leaf.kind == LeafKind::Executor],
+    ))?;
+    if inserted == 0 {
+        return Err(CommitError::AlreadyExists);
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct SqliteSequencer {
@@ -14,13 +29,25 @@ pub struct SqliteSequencer {
 }
 
 impl SqliteSequencer {
-    pub fn new(connection: Connection, limits: MembershipLimits) -> Self {
-        Self { connection, limits }
+    pub fn new(connection: Connection, limits: MembershipLimits) -> Result<Self, CommitError> {
+        storage(connection.pragma_update(None, "foreign_keys", true))?;
+        let enabled = storage(
+            connection.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0)),
+        )?;
+        if !enabled {
+            return Err(CommitError::Storage);
+        }
+        Ok(Self { connection, limits })
     }
 }
 
 impl Sequencer for SqliteSequencer {
-    fn create_group(&mut self, group: GroupId, leaves: &[Leaf]) -> Result<(), CommitError> {
+    fn create_group(
+        &mut self,
+        group: GroupId,
+        creator: DeviceId,
+        leaves: &[DeviceId],
+    ) -> Result<(), CommitError> {
         let group = group.0.to_be_bytes();
         let tx = storage(
             self.connection
@@ -33,8 +60,9 @@ impl Sequencer for SqliteSequencer {
         if created == 0 {
             return Err(CommitError::AlreadyExists);
         }
-        Membership::from_leaves(leaves, self.limits)?;
-        for leaf in leaves {
+        let leaves = resolve_registered(&tx, leaves)?;
+        Membership::from_leaves(creator, &leaves, self.limits)?;
+        for leaf in &leaves {
             insert_leaf(&tx, &group, leaf)?;
         }
         storage(tx.commit())
@@ -54,7 +82,11 @@ impl Sequencer for SqliteSequencer {
         )?;
         let current = read_epoch(&tx, &group)?;
         let membership = read_roster(&tx, &group)?;
-        let (next, _) = membership.accept(current, seen, sender, change, self.limits)?;
+        let next = membership.next_epoch(current, seen, sender)?;
+        let add = resolve_registered(&tx, change.add)?;
+        membership.with_change(&add, change.remove, self.limits)?;
+        // IMMEDIATE serializes roster updates across connections. The SQL CAS
+        // is a second check on the epoch read inside that transaction.
         let affected = storage(tx.execute(
             "UPDATE groups SET epoch = epoch + 1 WHERE id = ?1 AND epoch = ?2",
             params![group, current.0 as i64],
@@ -73,7 +105,7 @@ impl Sequencer for SqliteSequencer {
                 return Err(CommitError::Storage);
             }
         }
-        for leaf in change.add {
+        for leaf in &add {
             insert_leaf(&tx, &group, leaf)?;
         }
         storage(tx.commit())?;
@@ -92,6 +124,32 @@ impl Sequencer for SqliteSequencer {
         storage(tx.commit())?;
         Ok(recipients)
     }
+}
+
+fn resolve_registered(
+    connection: &Connection,
+    devices: &[DeviceId],
+) -> Result<Vec<Leaf>, CommitError> {
+    let mut statement = storage(
+        connection.prepare("SELECT executor FROM sequencer_registered_leaves WHERE device_id = ?1"),
+    )?;
+    devices
+        .iter()
+        .map(|&device| {
+            let executor = storage(
+                statement
+                    .query_row([device.0.to_be_bytes()], |row| row.get::<_, bool>(0))
+                    .optional(),
+            )?
+            .ok_or(CommitError::UnregisteredLeaf)?;
+            let kind = if executor {
+                LeafKind::Executor
+            } else {
+                LeafKind::Member
+            };
+            Ok(Leaf { device, kind })
+        })
+        .collect()
 }
 
 fn read_epoch(connection: &Connection, group: &[u8; 16]) -> Result<Epoch, CommitError> {

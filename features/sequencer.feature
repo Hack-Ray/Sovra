@@ -33,7 +33,7 @@
     當裝置 "A" 送出移除 "B" 並加入 "C" 的 commit
     那麼裝置 "A" 的 commit 被接受，群組進入 epoch 1
     而且裝置 "B" 無法寄件
-    而且裝置 "C" 的收件名單為 "A" 與 "C"
+    而且裝置 "C" 的收件名單只有 "A"
 
     例子:
       | 後端   |
@@ -45,6 +45,21 @@
     而且群組 "G" 目前在 epoch 0
     當裝置 "A" 送出增加第三個成員的 commit
     那麼該 commit 超過群組名單上限
+    當裝置 "B" 送出在 epoch 0 做的 commit
+    那麼裝置 "B" 的 commit 被接受，群組進入 epoch 1
+
+    例子:
+      | 後端   |
+      | 記憶體 |
+      | SQLite |
+
+
+  場景大綱: 未註冊裝置不能透過 commit 加入
+    假如使用 <後端> sequencer
+    而且群組 "G" 目前在 epoch 0
+    當裝置 "A" 送出移除 "B" 並加入 "Z" 的 commit
+    那麼裝置 "A" 的 commit 因為新裝置尚未註冊而被拒
+    而且裝置 "B" 的收件名單只有 "A"
     當裝置 "B" 送出在 epoch 0 做的 commit
     那麼裝置 "B" 的 commit 被接受，群組進入 epoch 1
 

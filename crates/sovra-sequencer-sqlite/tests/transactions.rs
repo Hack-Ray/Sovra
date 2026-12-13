@@ -6,7 +6,7 @@ use std::{
 use rusqlite::Connection;
 use sovra_protocol::{DeviceId, Epoch, GroupId};
 use sovra_sequencer::{CommitError, Leaf, LeafKind, MembershipChange, MembershipLimits, Sequencer};
-use sovra_sequencer_sqlite::{SqliteSequencer, SCHEMA};
+use sovra_sequencer_sqlite::{provision_registered_leaf, SqliteSequencer, REGISTRY_SCHEMA, SCHEMA};
 
 const GROUP: GroupId = GroupId(u128::MAX);
 const SENDER: DeviceId = DeviceId(1);
@@ -28,9 +28,12 @@ fn concurrent_writers_at_one_epoch_accept_exactly_one_roster() {
     connection
         .pragma_update(None, "journal_mode", "WAL")
         .unwrap();
-    connection.execute_batch(SCHEMA).unwrap();
-    let mut readback = SqliteSequencer::new(connection, MembershipLimits::default());
-    readback.create_group(GROUP, &[member(SENDER.0)]).unwrap();
+    install_schema(&connection);
+    for id in 1..=1 + WRITERS as u128 {
+        provision_registered_leaf(&connection, member(id)).unwrap();
+    }
+    let mut readback = SqliteSequencer::new(connection, MembershipLimits::default()).unwrap();
+    readback.create_group(GROUP, SENDER, &[SENDER]).unwrap();
 
     let barrier = Arc::new(Barrier::new(WRITERS));
     let writers = (2..2 + WRITERS as u128)
@@ -38,7 +41,8 @@ fn concurrent_writers_at_one_epoch_accept_exactly_one_roster() {
             let connection = Connection::open(&db).unwrap();
             let barrier = barrier.clone();
             thread::spawn(move || {
-                let mut sequencer = SqliteSequencer::new(connection, MembershipLimits::default());
+                let mut sequencer =
+                    SqliteSequencer::new(connection, MembershipLimits::default()).unwrap();
                 let added = member(id);
                 barrier.wait();
                 let result = sequencer.accept_commit(
@@ -46,7 +50,7 @@ fn concurrent_writers_at_one_epoch_accept_exactly_one_roster() {
                     Epoch(0),
                     SENDER,
                     MembershipChange {
-                        add: &[added],
+                        add: &[added.device],
                         remove: &[],
                     },
                 );
@@ -67,17 +71,14 @@ fn concurrent_writers_at_one_epoch_accept_exactly_one_roster() {
     assert_eq!(winners.len(), 1);
     drop(readback);
     let connection = Connection::open(&db).unwrap();
-    let mut readback = SqliteSequencer::new(connection, MembershipLimits::default());
-    assert_eq!(
-        readback.recipients(GROUP, SENDER),
-        Ok(vec![SENDER, winners[0]])
-    );
+    let mut readback = SqliteSequencer::new(connection, MembershipLimits::default()).unwrap();
+    assert_eq!(readback.recipients(GROUP, SENDER), Ok(vec![winners[0]]));
 }
 
 #[test]
 fn failed_leaf_insert_rolls_back_epoch_and_prior_leaf_delete() {
     let connection = Connection::open_in_memory().unwrap();
-    connection.execute_batch(SCHEMA).unwrap();
+    install_schema(&connection);
     connection
         .execute_batch(
             "CREATE TRIGGER reject_leaf BEFORE INSERT ON group_leaves
@@ -85,9 +86,12 @@ fn failed_leaf_insert_rolls_back_epoch_and_prior_leaf_delete() {
          BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
         )
         .unwrap();
-    let mut sequencer = SqliteSequencer::new(connection, MembershipLimits::default());
+    for id in 1..=3 {
+        provision_registered_leaf(&connection, member(id)).unwrap();
+    }
+    let mut sequencer = SqliteSequencer::new(connection, MembershipLimits::default()).unwrap();
     sequencer
-        .create_group(GROUP, &[member(SENDER.0), member(2)])
+        .create_group(GROUP, SENDER, &[SENDER, DeviceId(2)])
         .unwrap();
 
     assert_eq!(
@@ -96,16 +100,13 @@ fn failed_leaf_insert_rolls_back_epoch_and_prior_leaf_delete() {
             Epoch(0),
             SENDER,
             MembershipChange {
-                add: &[member(3)],
+                add: &[DeviceId(3)],
                 remove: &[DeviceId(2)],
             }
         ),
         Err(CommitError::Storage),
     );
-    assert_eq!(
-        sequencer.recipients(GROUP, DeviceId(2)),
-        Ok(vec![SENDER, DeviceId(2)])
-    );
+    assert_eq!(sequencer.recipients(GROUP, DeviceId(2)), Ok(vec![SENDER]));
     assert_eq!(
         sequencer.accept_commit(GROUP, Epoch(0), SENDER, MembershipChange::default()),
         Ok(Epoch(1)),
@@ -113,60 +114,9 @@ fn failed_leaf_insert_rolls_back_epoch_and_prior_leaf_delete() {
 }
 
 #[test]
-fn executor_limit_and_non_member_commit_do_not_advance_epoch() {
-    let connection = Connection::open_in_memory().unwrap();
-    connection.execute_batch(SCHEMA).unwrap();
-    let limits = MembershipLimits {
-        leaves: 3,
-        executors: 1,
-    };
-    let executor = |id| Leaf {
-        device: DeviceId(id),
-        kind: LeafKind::Executor,
-    };
-    let mut sequencer = SqliteSequencer::new(connection, limits);
-    sequencer
-        .create_group(GROUP, &[member(SENDER.0), executor(2)])
-        .unwrap();
-
-    assert_eq!(
-        sequencer.accept_commit(GROUP, Epoch(0), DeviceId(4), MembershipChange::default()),
-        Err(CommitError::NotAMember),
-    );
-    assert_eq!(
-        sequencer.accept_commit(
-            GROUP,
-            Epoch(0),
-            SENDER,
-            MembershipChange {
-                add: &[executor(3)],
-                remove: &[],
-            }
-        ),
-        Err(CommitError::ExecutorLimitExceeded),
-    );
-    assert_eq!(
-        sequencer.accept_commit(
-            GROUP,
-            Epoch(0),
-            SENDER,
-            MembershipChange {
-                add: &[executor(3)],
-                remove: &[DeviceId(2)],
-            }
-        ),
-        Ok(Epoch(1)),
-    );
-    assert_eq!(
-        sequencer.recipients(GROUP, SENDER),
-        Ok(vec![SENDER, DeviceId(3)])
-    );
-}
-
-#[test]
 fn epoch_does_not_overflow_sqlite_integer() {
     let connection = Connection::open_in_memory().unwrap();
-    connection.execute_batch(SCHEMA).unwrap();
+    install_schema(&connection);
     connection
         .execute(
             "INSERT INTO groups VALUES (?1, ?2)",
@@ -179,7 +129,7 @@ fn epoch_does_not_overflow_sqlite_integer() {
             rusqlite::params![GROUP.0.to_be_bytes(), SENDER.0.to_be_bytes()],
         )
         .unwrap();
-    let mut sequencer = SqliteSequencer::new(connection, MembershipLimits::default());
+    let mut sequencer = SqliteSequencer::new(connection, MembershipLimits::default()).unwrap();
 
     assert_eq!(
         sequencer.accept_commit(
@@ -190,4 +140,84 @@ fn epoch_does_not_overflow_sqlite_integer() {
         ),
         Err(CommitError::EpochExhausted),
     );
+}
+
+fn install_schema(connection: &Connection) {
+    connection.execute_batch(SCHEMA).unwrap();
+    connection.execute_batch(REGISTRY_SCHEMA).unwrap();
+}
+
+#[test]
+fn open_group_keeps_working_after_configuration_shrinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("metadata.sqlite");
+    let connection = Connection::open(&db).unwrap();
+    install_schema(&connection);
+    provision_registered_leaf(&connection, member(1)).unwrap();
+    let executor = |id| Leaf {
+        device: DeviceId(id),
+        kind: LeafKind::Executor,
+    };
+    provision_registered_leaf(&connection, executor(2)).unwrap();
+    provision_registered_leaf(&connection, executor(3)).unwrap();
+    assert_eq!(
+        provision_registered_leaf(&connection, member(3)),
+        Err(CommitError::AlreadyExists)
+    );
+    let mut original = SqliteSequencer::new(connection, MembershipLimits::default()).unwrap();
+    original
+        .create_group(GROUP, SENDER, &[SENDER, DeviceId(2)])
+        .unwrap();
+    drop(original);
+
+    let connection = Connection::open(&db).unwrap();
+    let mut lowered = SqliteSequencer::new(
+        connection,
+        MembershipLimits {
+            leaves: 1,
+            executors: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        lowered.accept_commit(
+            GROUP,
+            Epoch(0),
+            SENDER,
+            MembershipChange {
+                add: &[DeviceId(3)],
+                remove: &[]
+            }
+        ),
+        Err(CommitError::LeafLimitExceeded)
+    );
+    assert_eq!(
+        lowered.accept_commit(GROUP, Epoch(0), SENDER, MembershipChange::default()),
+        Ok(Epoch(1))
+    );
+    assert_eq!(
+        lowered.accept_commit(
+            GROUP,
+            Epoch(1),
+            SENDER,
+            MembershipChange {
+                add: &[DeviceId(3)],
+                remove: &[DeviceId(2)]
+            }
+        ),
+        Ok(Epoch(2))
+    );
+    assert_eq!(
+        lowered.accept_commit(
+            GROUP,
+            Epoch(2),
+            SENDER,
+            MembershipChange {
+                add: &[],
+                remove: &[DeviceId(3)]
+            }
+        ),
+        Ok(Epoch(3))
+    );
+    assert_eq!(lowered.recipients(GROUP, SENDER), Ok(vec![]));
 }

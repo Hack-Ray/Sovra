@@ -28,6 +28,7 @@ impl Databases {
             &[
                 include_str!("../migrations/metadata/001_init.sql"),
                 sovra_sequencer_sqlite::SCHEMA,
+                sovra_sequencer_sqlite::REGISTRY_SCHEMA,
             ],
         )?;
         initialize(
@@ -36,7 +37,8 @@ impl Databases {
             &[include_str!("../migrations/queue/001_init.sql")],
         )?;
         Ok(Self {
-            _sequencer: SqliteSequencer::new(metadata, MembershipLimits::default()),
+            _sequencer: SqliteSequencer::new(metadata, MembershipLimits::default())
+                .map_err(|_| io::Error::other("initialize sequencer"))?,
             _queue: queue,
         })
     }
@@ -141,7 +143,7 @@ mod tests {
 
         assert_eq!(pragma_i64(&meta, "application_id"), 0x5356_4D44);
         assert_eq!(pragma_i64(&queue, "application_id"), 0x5356_5155);
-        assert_eq!(pragma_i64(&meta, "user_version"), 2);
+        assert_eq!(pragma_i64(&meta, "user_version"), 3);
         assert_eq!(pragma_i64(&queue, "user_version"), 1);
         assert_eq!(journal_mode(&meta), "wal");
         assert_eq!(journal_mode(&queue), "wal");
@@ -153,7 +155,7 @@ mod tests {
         let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
         drop(Databases::open(&meta, &queue).unwrap());
         drop(Databases::open(&meta, &queue).unwrap());
-        assert_eq!(pragma_i64(&meta, "user_version"), 2);
+        assert_eq!(pragma_i64(&meta, "user_version"), 3);
         assert_eq!(pragma_i64(&queue, "user_version"), 1);
     }
 
@@ -168,19 +170,60 @@ mod tests {
         drop(meta_v1);
 
         drop(Databases::open(&meta, &queue).unwrap());
-        assert_eq!(pragma_i64(&meta, "user_version"), 2);
+        assert_eq!(pragma_i64(&meta, "user_version"), 3);
         assert_eq!(pragma_i64(&queue, "user_version"), 1);
-        for (path, count) in [(&meta, 2), (&queue, 0)] {
+        for (path, count) in [(&meta, 3), (&queue, 0)] {
             let objects: i64 = Connection::open(path)
                 .unwrap()
                 .query_row(
-                    "SELECT count(*) FROM sqlite_schema WHERE name IN ('groups', 'group_leaves')",
+                    "SELECT count(*) FROM sqlite_schema WHERE name IN ('groups', 'group_leaves', 'sequencer_registered_leaves')",
                     [],
                     |row| row.get(0),
                 )
                 .unwrap();
             assert_eq!(objects, count);
         }
+    }
+
+    #[test]
+    fn metadata_version_two_preserves_rosters_without_trusting_old_leaf_kinds() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        let v2 = Connection::open(&meta).unwrap();
+        v2.execute_batch(include_str!("../migrations/metadata/001_init.sql"))
+            .unwrap();
+        v2.execute_batch(sovra_sequencer_sqlite::SCHEMA).unwrap();
+        v2.pragma_update(None, "user_version", 2).unwrap();
+        v2.execute_batch(
+            "INSERT INTO groups VALUES (X'00000000000000000000000000000001', 42);
+             INSERT INTO group_leaves VALUES (
+                 X'00000000000000000000000000000001',
+                 X'00000000000000000000000000000002', 1
+             );",
+        )
+        .unwrap();
+        drop(v2);
+
+        drop(Databases::open(&meta, &queue).unwrap());
+
+        let upgraded = Connection::open(&meta).unwrap();
+        assert_eq!(pragma_i64(&meta, "user_version"), 3);
+        let epoch: i64 = upgraded
+            .query_row("SELECT epoch FROM groups", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(epoch, 42);
+        let executor: bool = upgraded
+            .query_row("SELECT executor FROM group_leaves", [], |row| row.get(0))
+            .unwrap();
+        assert!(executor);
+        let registered: usize = upgraded
+            .query_row(
+                "SELECT count(*) FROM sequencer_registered_leaves",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(registered, 0);
     }
 
     #[test]
