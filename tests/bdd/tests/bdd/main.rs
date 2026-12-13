@@ -1,3 +1,4 @@
+mod device_directory;
 mod offline_queue;
 mod sequencer;
 
@@ -8,7 +9,11 @@ use cucumber::{cli, writer::Stats as _, World as _};
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../features");
-    for file in ["sequencer.feature", "offline_queue.feature"] {
+    for file in [
+        "sequencer.feature",
+        "offline_queue.feature",
+        "device_directory.feature",
+    ] {
         assert!(features.join(file).is_file(), "missing BDD feature: {file}");
     }
 
@@ -18,7 +23,11 @@ async fn main() {
         .filter_run(features, |feature, rule, scenario| {
             let file = feature.path.as_deref().and_then(Path::file_name);
             match file.and_then(OsStr::to_str) {
-                Some(file @ ("sequencer.feature" | "offline_queue.feature")) => {
+                Some(
+                    file @ ("sequencer.feature"
+                    | "offline_queue.feature"
+                    | "device_directory.feature"),
+                ) => {
                     let mut tags = feature
                         .tags
                         .iter()

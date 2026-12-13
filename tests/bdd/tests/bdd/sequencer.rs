@@ -6,6 +6,7 @@ use sovra_sequencer::{CommitError, InMemorySequencer, Sequencer};
 
 #[derive(cucumber::World, Debug, Default)]
 pub struct ScenarioWorld {
+    pub(crate) directory: crate::device_directory::Fixture,
     sequencer: InMemorySequencer,
     group: Option<GroupId>,
     commits: BTreeMap<String, Result<Epoch, CommitError>>,

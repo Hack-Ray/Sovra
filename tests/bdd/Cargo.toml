@@ -10,6 +10,9 @@ sovra-ports = { path = "../../crates/sovra-ports" }
 
 [dev-dependencies]
 cucumber = "0.22"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
+sovra-device-signatures = { path = "../../crates/sovra-device-signatures" }
+sovra-directory = { path = "../../crates/sovra-directory" }
 sovra-protocol = { path = "../../crates/sovra-protocol" }
 sovra-sequencer = { path = "../../crates/sovra-sequencer" }
 tokio = { version = "1", features = ["macros", "rt"] }
