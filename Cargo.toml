@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sovra-protocol",
+    "crates/sovra-queue",
+    "crates/sovra-sequencer",
+    "crates/sovra-server",
+    "crates/sovra-bridge",
+]
+
+[workspace.package]
+edition = "2021"
+license = "UNLICENSED"
+publish = false
