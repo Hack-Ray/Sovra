@@ -10,10 +10,12 @@ sovra-ports = { path = "../../crates/sovra-ports" }
 
 [dev-dependencies]
 cucumber = "0.22"
+rusqlite = { version = "0.37", features = ["bundled"] }
+sovra-queue = { path = "../../crates/sovra-queue" }
+sovra-queue-sqlite = { path = "../../crates/sovra-queue-sqlite" }
 sovra-protocol = { path = "../../crates/sovra-protocol" }
 sovra-sequencer = { path = "../../crates/sovra-sequencer" }
 sovra-sequencer-sqlite = { path = "../../crates/sovra-sequencer-sqlite" }
-rusqlite = { version = "0.37", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 
 [[test]]

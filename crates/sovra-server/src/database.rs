@@ -4,15 +4,24 @@ use std::{
 };
 
 use rusqlite::{Connection, TransactionBehavior};
+use sovra_queue_sqlite::SqliteQueue;
 use sovra_sequencer::MembershipLimits;
 use sovra_sequencer_sqlite::SqliteSequencer;
 
+const DEFAULT_APPLICATION_QUEUE_QUOTA: u32 = 1_000;
+
 pub struct Databases {
     _sequencer: SqliteSequencer,
-    _queue: Connection,
+    queue: SqliteQueue,
 }
 
 impl Databases {
+    pub fn expire_queue_dedup(&mut self) {
+        if self.queue.expire_dedup().is_err() {
+            tracing::warn!("queue dedup maintenance failed");
+        }
+    }
+
     pub fn open(metadata: &Path, queue: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let metadata_path = prepare_file(metadata)?;
         let queue_path = prepare_file(queue)?;
@@ -34,12 +43,15 @@ impl Databases {
         initialize(
             &mut queue,
             0x5356_5155,
-            &[include_str!("../migrations/queue/001_init.sql")],
+            &[
+                include_str!("../migrations/queue/001_init.sql"),
+                include_str!("../migrations/queue/002_entries.sql"),
+            ],
         )?;
         Ok(Self {
             _sequencer: SqliteSequencer::new(metadata, MembershipLimits::default())
                 .map_err(|_| io::Error::other("initialize sequencer"))?,
-            _queue: queue,
+            queue: SqliteQueue::from_connection(queue, DEFAULT_APPLICATION_QUEUE_QUOTA)?,
         })
     }
 }
@@ -144,9 +156,28 @@ mod tests {
         assert_eq!(pragma_i64(&meta, "application_id"), 0x5356_4D44);
         assert_eq!(pragma_i64(&queue, "application_id"), 0x5356_5155);
         assert_eq!(pragma_i64(&meta, "user_version"), 3);
-        assert_eq!(pragma_i64(&queue, "user_version"), 1);
+        assert_eq!(pragma_i64(&queue, "user_version"), 2);
         assert_eq!(journal_mode(&meta), "wal");
         assert_eq!(journal_mode(&queue), "wal");
+    }
+
+    #[test]
+    fn queue_schema_is_installed_only_in_the_queue_file() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        drop(Databases::open(&meta, &queue).unwrap());
+
+        for (path, expected) in [(&meta, 0_i64), (&queue, 2)] {
+            let tables: i64 = Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE name IN ('queue_application', 'queue_handshake')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, expected);
+        }
     }
 
     #[test]
@@ -156,7 +187,57 @@ mod tests {
         drop(Databases::open(&meta, &queue).unwrap());
         drop(Databases::open(&meta, &queue).unwrap());
         assert_eq!(pragma_i64(&meta, "user_version"), 3);
-        assert_eq!(pragma_i64(&queue, "user_version"), 1);
+        assert_eq!(pragma_i64(&queue, "user_version"), 2);
+    }
+
+    #[test]
+    fn legacy_queue_payload_and_dedup_metadata_survive_version_two_upgrade() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        let legacy = Connection::open(&queue).unwrap();
+        legacy
+            .execute_batch(include_str!("../migrations/queue/001_init.sql"))
+            .unwrap();
+        let schema = include_str!("../migrations/queue/002_entries.sql");
+        legacy
+            .execute_batch(schema.split_once("ALTER TABLE").unwrap().0)
+            .unwrap();
+        legacy
+            .execute_batch(
+                "INSERT INTO queue_heads VALUES (X'01', 2);
+             INSERT INTO queue_message_ids VALUES (X'01', X'11', X'21', 1);
+             INSERT INTO queue_message_ids VALUES (X'01', X'12', X'21', 2);
+             INSERT INTO queue_application VALUES (X'01', 1, X'11', X'21', X'0102', X'AABB');",
+            )
+            .unwrap();
+        drop(legacy);
+        drop(Databases::open(&meta, &queue).unwrap());
+        drop(Databases::open(&meta, &queue).unwrap());
+
+        let current = Connection::open(&queue).unwrap();
+        assert_eq!(pragma_i64(&queue, "user_version"), 2);
+        let pending: (i64, String, bool) = current.query_row(
+            "SELECT kind, hex(epoch), completed_at IS NULL FROM queue_message_ids WHERE seq = 1",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(pending, (0, "0102".into(), true));
+        let retired: bool = current
+            .query_row(
+                "SELECT kind IS NULL AND epoch IS NULL AND completed_at IS NOT NULL
+             FROM queue_message_ids WHERE seq = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(retired);
+        let ciphertext: Vec<u8> = current
+            .query_row(
+                "SELECT ciphertext FROM queue_application WHERE seq = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ciphertext, [0xAA, 0xBB]);
     }
 
     #[test]
@@ -171,7 +252,7 @@ mod tests {
 
         drop(Databases::open(&meta, &queue).unwrap());
         assert_eq!(pragma_i64(&meta, "user_version"), 3);
-        assert_eq!(pragma_i64(&queue, "user_version"), 1);
+        assert_eq!(pragma_i64(&queue, "user_version"), 2);
         for (path, count) in [(&meta, 3), (&queue, 0)] {
             let objects: i64 = Connection::open(path)
                 .unwrap()
