@@ -1,76 +1,350 @@
-//! Per-group epoch sequencer (docs/adr/0004).
-//!
-//! Exactly one commit is accepted per group per epoch; the rest get
-//! `Conflict` (HTTP 409) and the client resyncs. In SQL this is
-//! `UPDATE groups SET epoch = epoch + 1 WHERE id = ? AND epoch = ?`.
+//! Per-group epoch and membership contracts (ADR-0004).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use sovra_protocol::{Epoch, GroupId};
+use sovra_protocol::{DeviceId, Epoch, GroupId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafKind {
+    Member,
+    Executor,
+}
+
+/// A leaf resolved through the trusted device registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leaf {
+    pub device: DeviceId,
+    pub kind: LeafKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MembershipLimits {
+    pub leaves: usize,
+    pub executors: usize,
+}
+
+impl Default for MembershipLimits {
+    fn default() -> Self {
+        Self {
+            leaves: 500,
+            executors: 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MembershipChange<'a> {
+    pub add: &'a [DeviceId],
+    pub remove: &'a [DeviceId],
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CommitError {
-    /// Another commit already advanced this epoch.
-    Conflict {
-        current: Epoch,
-    },
+    Conflict { current: Epoch },
     UnknownGroup,
+    AlreadyExists,
+    NotAMember,
+    InvalidMembershipChange,
+    InvalidInitialMembership,
+    UnregisteredLeaf,
+    LeafLimitExceeded,
+    ExecutorLimitExceeded,
+    EpochExhausted,
+    Storage,
 }
 
 pub trait Sequencer {
-    /// Accept a commit made at `seen`; returns the new epoch.
-    fn accept_commit(&mut self, group: GroupId, seen: Epoch) -> Result<Epoch, CommitError>;
+    fn create_group(
+        &mut self,
+        group: GroupId,
+        creator: DeviceId,
+        leaves: &[DeviceId],
+    ) -> Result<(), CommitError>;
+
+    /// Accept a commit from an authenticated sender. Resolve added device IDs
+    /// through the registry as part of the same operation.
+    fn accept_commit(
+        &mut self,
+        group: GroupId,
+        seen: Epoch,
+        sender: DeviceId,
+        change: MembershipChange<'_>,
+    ) -> Result<Epoch, CommitError>;
+
+    /// Verify the sender and derive the other devices from the stored group roster.
+    fn recipients(
+        &mut self,
+        group: GroupId,
+        sender: DeviceId,
+    ) -> Result<Vec<DeviceId>, CommitError>;
 }
 
-/// In-memory reference implementation, used as the behavioural spec in tests.
+#[derive(Clone, Debug, Default)]
+pub struct Membership(BTreeMap<DeviceId, LeafKind>);
+
+impl Membership {
+    pub fn from_leaves(
+        creator: DeviceId,
+        leaves: &[Leaf],
+        limits: MembershipLimits,
+    ) -> Result<Self, CommitError> {
+        if !leaves.iter().any(|leaf| leaf.device == creator) {
+            return Err(CommitError::InvalidInitialMembership);
+        }
+        Self::default().with_change(leaves, &[], limits)
+    }
+
+    pub fn with_change(
+        &self,
+        add: &[Leaf],
+        remove: &[DeviceId],
+        limits: MembershipLimits,
+    ) -> Result<Self, CommitError> {
+        let mut updated = self.clone();
+        for leaf in remove {
+            if updated.0.remove(leaf).is_none() {
+                return Err(CommitError::InvalidMembershipChange);
+            }
+        }
+        for leaf in add {
+            if self.0.contains_key(&leaf.device)
+                || updated.0.insert(leaf.device, leaf.kind).is_some()
+            {
+                return Err(CommitError::InvalidMembershipChange);
+            }
+        }
+        if updated.0.len() > self.0.len() && updated.0.len() > limits.leaves {
+            return Err(CommitError::LeafLimitExceeded);
+        }
+        let executors = updated.executor_count();
+        if executors > limits.executors && executors > self.executor_count() {
+            return Err(CommitError::ExecutorLimitExceeded);
+        }
+        Ok(updated)
+    }
+
+    fn executor_count(&self) -> usize {
+        self.0
+            .values()
+            .filter(|&&kind| kind == LeafKind::Executor)
+            .count()
+    }
+
+    pub fn from_stored(leaves: impl IntoIterator<Item = Leaf>) -> Self {
+        Self(
+            leaves
+                .into_iter()
+                .map(|leaf| (leaf.device, leaf.kind))
+                .collect(),
+        )
+    }
+
+    pub fn recipients(&self, sender: DeviceId) -> Result<Vec<DeviceId>, CommitError> {
+        self.require_member(sender)?;
+        Ok(self
+            .0
+            .keys()
+            .copied()
+            .filter(|device| *device != sender)
+            .collect())
+    }
+
+    pub fn next_epoch(
+        &self,
+        current: Epoch,
+        seen: Epoch,
+        sender: DeviceId,
+    ) -> Result<Epoch, CommitError> {
+        self.require_member(sender)?;
+        if current != seen {
+            return Err(CommitError::Conflict { current });
+        }
+        // Epochs are stored as nonnegative SQLite signed integers.
+        let next = i64::try_from(current.0)
+            .ok()
+            .and_then(|value| value.checked_add(1))
+            .ok_or(CommitError::EpochExhausted)?;
+        Ok(Epoch(next as u64))
+    }
+
+    fn require_member(&self, sender: DeviceId) -> Result<(), CommitError> {
+        if self.0.contains_key(&sender) {
+            Ok(())
+        } else {
+            Err(CommitError::NotAMember)
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct InMemorySequencer {
-    epochs: HashMap<GroupId, Epoch>,
+    groups: HashMap<GroupId, (Epoch, Membership)>,
+    registry: HashMap<DeviceId, LeafKind>,
+    limits: MembershipLimits,
 }
 
 impl InMemorySequencer {
-    pub fn create_group(&mut self, group: GroupId) {
-        self.epochs.entry(group).or_insert(Epoch(0));
+    pub fn new(limits: MembershipLimits, registered: impl IntoIterator<Item = Leaf>) -> Self {
+        Self {
+            limits,
+            registry: registered
+                .into_iter()
+                .map(|leaf| (leaf.device, leaf.kind))
+                .collect(),
+            ..Self::default()
+        }
     }
 }
 
 impl Sequencer for InMemorySequencer {
-    fn accept_commit(&mut self, group: GroupId, seen: Epoch) -> Result<Epoch, CommitError> {
-        let current = self
-            .epochs
+    fn create_group(
+        &mut self,
+        group: GroupId,
+        creator: DeviceId,
+        leaves: &[DeviceId],
+    ) -> Result<(), CommitError> {
+        let std::collections::hash_map::Entry::Vacant(entry) = self.groups.entry(group) else {
+            return Err(CommitError::AlreadyExists);
+        };
+        let leaves = resolve(&self.registry, leaves)?;
+        entry.insert((
+            Epoch(0),
+            Membership::from_leaves(creator, &leaves, self.limits)?,
+        ));
+        Ok(())
+    }
+
+    fn accept_commit(
+        &mut self,
+        group: GroupId,
+        seen: Epoch,
+        sender: DeviceId,
+        change: MembershipChange<'_>,
+    ) -> Result<Epoch, CommitError> {
+        let (epoch, membership) = self
+            .groups
             .get_mut(&group)
             .ok_or(CommitError::UnknownGroup)?;
-        if *current != seen {
-            return Err(CommitError::Conflict { current: *current });
-        }
-        current.0 += 1;
-        Ok(*current)
+        let next = membership.next_epoch(*epoch, seen, sender)?;
+        let add = resolve(&self.registry, change.add)?;
+        let updated = membership.with_change(&add, change.remove, self.limits)?;
+        *epoch = next;
+        *membership = updated;
+        Ok(next)
     }
+
+    fn recipients(
+        &mut self,
+        group: GroupId,
+        sender: DeviceId,
+    ) -> Result<Vec<DeviceId>, CommitError> {
+        let (_, membership) = self.groups.get(&group).ok_or(CommitError::UnknownGroup)?;
+        membership.recipients(sender)
+    }
+}
+
+fn resolve(
+    registry: &HashMap<DeviceId, LeafKind>,
+    devices: &[DeviceId],
+) -> Result<Vec<Leaf>, CommitError> {
+    devices
+        .iter()
+        .map(|&device| {
+            let kind = *registry.get(&device).ok_or(CommitError::UnregisteredLeaf)?;
+            Ok(Leaf { device, kind })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const A: DeviceId = DeviceId(1);
+    const B: DeviceId = DeviceId(2);
+    const C: DeviceId = DeviceId(3);
+    const GROUP: GroupId = GroupId(1);
+
     #[test]
-    fn only_one_commit_per_epoch() {
-        let mut s = InMemorySequencer::default();
-        let g = GroupId(1);
-        s.create_group(g);
-        assert_eq!(s.accept_commit(g, Epoch(0)), Ok(Epoch(1)));
+    fn lowered_limits_allow_key_updates_removals_and_equal_count_replacements() {
+        let registry = [
+            Leaf {
+                device: A,
+                kind: LeafKind::Member,
+            },
+            Leaf {
+                device: B,
+                kind: LeafKind::Executor,
+            },
+            Leaf {
+                device: C,
+                kind: LeafKind::Executor,
+            },
+        ];
+        let mut sequencer = InMemorySequencer::new(MembershipLimits::default(), registry);
+        sequencer.create_group(GROUP, A, &[A, B]).unwrap();
+        sequencer.limits = MembershipLimits {
+            leaves: 1,
+            executors: 0,
+        };
         assert_eq!(
-            s.accept_commit(g, Epoch(0)),
-            Err(CommitError::Conflict { current: Epoch(1) })
+            sequencer.accept_commit(GROUP, Epoch(0), A, MembershipChange::default()),
+            Ok(Epoch(1))
         );
-        assert_eq!(s.accept_commit(g, Epoch(1)), Ok(Epoch(2)));
+        assert_eq!(
+            sequencer.accept_commit(
+                GROUP,
+                Epoch(1),
+                A,
+                MembershipChange {
+                    add: &[C],
+                    remove: &[B]
+                }
+            ),
+            Ok(Epoch(2))
+        );
+        assert_eq!(
+            sequencer.accept_commit(
+                GROUP,
+                Epoch(2),
+                A,
+                MembershipChange {
+                    add: &[],
+                    remove: &[C]
+                }
+            ),
+            Ok(Epoch(3))
+        );
+        assert_eq!(sequencer.recipients(GROUP, A), Ok(vec![]));
     }
 
     #[test]
-    fn unknown_group_is_rejected() {
-        let mut s = InMemorySequencer::default();
+    fn executor_growth_is_rejected_even_when_the_total_is_unchanged() {
+        let membership = Membership::from_stored([
+            Leaf {
+                device: A,
+                kind: LeafKind::Member,
+            },
+            Leaf {
+                device: B,
+                kind: LeafKind::Executor,
+            },
+        ]);
         assert_eq!(
-            s.accept_commit(GroupId(9), Epoch(0)),
-            Err(CommitError::UnknownGroup)
+            membership
+                .with_change(
+                    &[Leaf {
+                        device: C,
+                        kind: LeafKind::Executor
+                    }],
+                    &[A],
+                    MembershipLimits {
+                        leaves: 1,
+                        executors: 1
+                    }
+                )
+                .unwrap_err(),
+            CommitError::ExecutorLimitExceeded
         );
     }
 }

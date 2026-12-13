@@ -5,11 +5,13 @@ use std::{
 
 use rusqlite::{Connection, TransactionBehavior};
 use sovra_queue_sqlite::SqliteQueue;
+use sovra_sequencer::MembershipLimits;
+use sovra_sequencer_sqlite::SqliteSequencer;
 
 const DEFAULT_APPLICATION_QUEUE_QUOTA: u32 = 1_000;
 
 pub struct Databases {
-    _metadata: Connection,
+    _sequencer: SqliteSequencer,
     queue: SqliteQueue,
 }
 
@@ -32,17 +34,23 @@ impl Databases {
         initialize(
             &mut metadata,
             0x5356_4D44,
-            include_str!("../migrations/metadata/001_init.sql"),
-            None,
+            &[
+                include_str!("../migrations/metadata/001_init.sql"),
+                sovra_sequencer_sqlite::SCHEMA,
+                sovra_sequencer_sqlite::REGISTRY_SCHEMA,
+            ],
         )?;
         initialize(
             &mut queue,
             0x5356_5155,
-            include_str!("../migrations/queue/001_init.sql"),
-            Some(include_str!("../migrations/queue/002_entries.sql")),
+            &[
+                include_str!("../migrations/queue/001_init.sql"),
+                include_str!("../migrations/queue/002_entries.sql"),
+            ],
         )?;
         Ok(Self {
-            _metadata: metadata,
+            _sequencer: SqliteSequencer::new(metadata, MembershipLimits::default())
+                .map_err(|_| io::Error::other("initialize sequencer"))?,
             queue: SqliteQueue::from_connection(queue, DEFAULT_APPLICATION_QUEUE_QUOTA)?,
         })
     }
@@ -78,8 +86,7 @@ fn prepare_file(path: &Path) -> io::Result<PathBuf> {
 fn initialize(
     connection: &mut Connection,
     application_id: i32,
-    initial_migration: &str,
-    second_migration: Option<&str>,
+    migrations: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = tx.pragma_query_value(None, "application_id", |row| row.get::<_, i32>(0))?;
@@ -91,16 +98,14 @@ fn initialize(
             if objects != 0 {
                 return Err(io::Error::other("unrecognized SQLite database").into());
             }
-            tx.execute_batch(initial_migration)?;
         }
-        (id, 1) if id == application_id => {}
-        (id, 2) if id == application_id && second_migration.is_some() => {}
+        (id, version)
+            if id == application_id && (1..=migrations.len() as i32).contains(&version) => {}
         _ => return Err(io::Error::other("unexpected database role or schema version").into()),
     }
-    if version < 2 {
-        if let Some(sql) = second_migration {
-            tx.execute_batch(sql)?;
-        }
+    for (index, migration) in migrations.iter().enumerate().skip(version as usize) {
+        tx.execute_batch(migration)?;
+        tx.pragma_update(None, "user_version", (index + 1) as i32)?;
     }
     tx.commit()?;
 
@@ -150,7 +155,7 @@ mod tests {
 
         assert_eq!(pragma_i64(&meta, "application_id"), 0x5356_4D44);
         assert_eq!(pragma_i64(&queue, "application_id"), 0x5356_5155);
-        assert_eq!(pragma_i64(&meta, "user_version"), 1);
+        assert_eq!(pragma_i64(&meta, "user_version"), 3);
         assert_eq!(pragma_i64(&queue, "user_version"), 2);
         assert_eq!(journal_mode(&meta), "wal");
         assert_eq!(journal_mode(&queue), "wal");
@@ -181,7 +186,7 @@ mod tests {
         let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
         drop(Databases::open(&meta, &queue).unwrap());
         drop(Databases::open(&meta, &queue).unwrap());
-        assert_eq!(pragma_i64(&meta, "user_version"), 1);
+        assert_eq!(pragma_i64(&meta, "user_version"), 3);
         assert_eq!(pragma_i64(&queue, "user_version"), 2);
     }
 
@@ -233,6 +238,73 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ciphertext, [0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn metadata_version_one_upgrades_without_modifying_queue_version() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        let meta_v1 = Connection::open(&meta).unwrap();
+        meta_v1
+            .execute_batch(include_str!("../migrations/metadata/001_init.sql"))
+            .unwrap();
+        drop(meta_v1);
+
+        drop(Databases::open(&meta, &queue).unwrap());
+        assert_eq!(pragma_i64(&meta, "user_version"), 3);
+        assert_eq!(pragma_i64(&queue, "user_version"), 2);
+        for (path, count) in [(&meta, 3), (&queue, 0)] {
+            let objects: i64 = Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE name IN ('groups', 'group_leaves', 'sequencer_registered_leaves')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(objects, count);
+        }
+    }
+
+    #[test]
+    fn metadata_version_two_preserves_rosters_without_trusting_old_leaf_kinds() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        let v2 = Connection::open(&meta).unwrap();
+        v2.execute_batch(include_str!("../migrations/metadata/001_init.sql"))
+            .unwrap();
+        v2.execute_batch(sovra_sequencer_sqlite::SCHEMA).unwrap();
+        v2.pragma_update(None, "user_version", 2).unwrap();
+        v2.execute_batch(
+            "INSERT INTO groups VALUES (X'00000000000000000000000000000001', 42);
+             INSERT INTO group_leaves VALUES (
+                 X'00000000000000000000000000000001',
+                 X'00000000000000000000000000000002', 1
+             );",
+        )
+        .unwrap();
+        drop(v2);
+
+        drop(Databases::open(&meta, &queue).unwrap());
+
+        let upgraded = Connection::open(&meta).unwrap();
+        assert_eq!(pragma_i64(&meta, "user_version"), 3);
+        let epoch: i64 = upgraded
+            .query_row("SELECT epoch FROM groups", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(epoch, 42);
+        let executor: bool = upgraded
+            .query_row("SELECT executor FROM group_leaves", [], |row| row.get(0))
+            .unwrap();
+        assert!(executor);
+        let registered: usize = upgraded
+            .query_row(
+                "SELECT count(*) FROM sequencer_registered_leaves",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(registered, 0);
     }
 
     #[test]
