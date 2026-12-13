@@ -92,3 +92,98 @@ fn initialize(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// A fresh, empty directory per test (no tempfile crate needed).
+    fn temp_dir() -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("sovra-db-test-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pragma_i64(path: &Path, name: &str) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .pragma_query_value(None, name, |row| row.get(0))
+            .unwrap()
+    }
+
+    fn journal_mode(path: &Path) -> String {
+        Connection::open(path)
+            .unwrap()
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn fresh_files_get_their_own_role_version_and_wal() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        drop(Databases::open(&meta, &queue).unwrap());
+
+        assert_eq!(pragma_i64(&meta, "application_id"), 0x5356_4D44);
+        assert_eq!(pragma_i64(&queue, "application_id"), 0x5356_5155);
+        assert_eq!(pragma_i64(&meta, "user_version"), 1);
+        assert_eq!(pragma_i64(&queue, "user_version"), 1);
+        assert_eq!(journal_mode(&meta), "wal");
+        assert_eq!(journal_mode(&queue), "wal");
+    }
+
+    #[test]
+    fn reopening_is_idempotent() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        drop(Databases::open(&meta, &queue).unwrap());
+        drop(Databases::open(&meta, &queue).unwrap());
+        assert_eq!(pragma_i64(&meta, "user_version"), 1);
+        assert_eq!(pragma_i64(&queue, "user_version"), 1);
+    }
+
+    #[test]
+    fn same_file_is_rejected_without_migrating_it() {
+        let dir = temp_dir();
+        let path = dir.join("one.db");
+        assert!(Databases::open(&path, &path).is_err());
+        assert_eq!(pragma_i64(&path, "application_id"), 0);
+        assert_eq!(pragma_i64(&path, "user_version"), 0);
+    }
+
+    #[test]
+    fn swapped_roles_are_rejected() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        drop(Databases::open(&meta, &queue).unwrap());
+        assert!(Databases::open(&queue, &meta).is_err());
+    }
+
+    #[test]
+    fn sqlite_sidecar_names_are_rejected() {
+        let dir = temp_dir();
+        for name in ["x.db-wal", "x.db-shm", "x.db-journal"] {
+            assert!(
+                Databases::open(&dir.join(name), &dir.join("queue.db")).is_err(),
+                "{name} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_sqlite_database_is_rejected() {
+        let dir = temp_dir();
+        let foreign = dir.join("foreign.db");
+        Connection::open(&foreign)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (x INTEGER);")
+            .unwrap();
+        assert!(Databases::open(&foreign, &dir.join("queue.db")).is_err());
+    }
+}
