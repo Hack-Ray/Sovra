@@ -1,0 +1,44 @@
+mod offline_queue;
+mod sequencer;
+
+use std::{ffi::OsStr, path::Path};
+
+use cucumber::{cli, writer::Stats as _, World as _};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../features");
+    for file in ["sequencer.feature", "offline_queue.feature"] {
+        assert!(features.join(file).is_file(), "missing BDD feature: {file}");
+    }
+
+    let result = sequencer::ScenarioWorld::cucumber()
+        .fail_on_skipped()
+        .with_cli(cli::Opts::<_, _, _, cli::Empty>::default())
+        .filter_run(features, |feature, rule, scenario| {
+            let file = feature.path.as_deref().and_then(Path::file_name);
+            match file.and_then(OsStr::to_str) {
+                Some(file @ ("sequencer.feature" | "offline_queue.feature")) => {
+                    let mut tags = feature
+                        .tags
+                        .iter()
+                        .chain(rule.into_iter().flat_map(|rule| &rule.tags))
+                        .chain(&scenario.tags);
+                    if tags.any(|tag| tag == "pending") {
+                        println!(
+                            "PENDING {file}:{} {}",
+                            scenario.position.line, scenario.name
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            }
+        })
+        .await;
+
+    assert!(!result.execution_has_failed(), "BDD execution failed");
+    assert!(result.passed_steps() > 0, "BDD executed no steps");
+}

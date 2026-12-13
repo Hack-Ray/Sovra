@@ -29,5 +29,8 @@ jobs:
       - name: Clippy
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test
-        run: cargo +stable test --workspace --locked
+      - name: Workspace tests
+        run: cargo +stable test --workspace --exclude sovra-bdd --locked
+
+      - name: BDD scenarios
+        run: cargo +stable test -p sovra-bdd --test bdd --locked

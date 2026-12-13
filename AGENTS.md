@@ -43,9 +43,14 @@
 ```sh
 cargo check --workspace
 cargo test --workspace
+cargo test -p sovra-bdd --test bdd --locked
 cargo fmt --all -- --check
 cargo clippy --workspace -- -D warnings
 ```
+
+`cargo test --workspace` 會執行 Rust 測試與 BDD。只跑 BDD 時，使用 `cargo test -p sovra-bdd --test bdd --locked`。CI 會將 BDD 結果列為獨立步驟。Runner 目前執行 sequencer 的情境，並列出以 `@pending` 標記的離線佇列情境。Pending 情境不列入通過數。移除 `@pending` 時，須一併補齊對應步驟定義。
+
+`features/ci.feature` 與 `features/server_startup.feature` 保留為驗收規格。這兩個檔案尚未接入 BDD runner。新增可執行的 feature 時，在 `tests/bdd/tests/bdd/main.rs` 登錄檔名，並補齊步驟定義。
 
 ## 結構
 
@@ -58,6 +63,7 @@ crates/
   sovra-server     單一伺服器執行檔（gateway + router + 上述模組）
   sovra-bridge     使用者端 bridge／執行器 CLI
 features/          BDD 情境（Gherkin，繁體中文）
+tests/bdd/         cucumber-rs 測試與測試替身
 ```
 
 目前只有介面與型別；實作依 ARCHITECTURE.md 第 13 節分期進行。
