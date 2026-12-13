@@ -1,4 +1,5 @@
 mod offline_queue;
+mod queue_sqlite;
 mod sequencer;
 
 use std::{ffi::OsStr, path::Path};
@@ -8,14 +9,18 @@ use cucumber::{cli, writer::Stats as _, World as _};
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let features = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../features");
-    for file in ["sequencer.feature", "offline_queue.feature"] {
+    for file in [
+        "sequencer.feature",
+        "offline_queue.feature",
+        "queue_sqlite.feature",
+    ] {
         assert!(features.join(file).is_file(), "missing BDD feature: {file}");
     }
 
     let result = sequencer::ScenarioWorld::cucumber()
         .fail_on_skipped()
         .with_cli(cli::Opts::<_, _, _, cli::Empty>::default())
-        .filter_run(features, |feature, rule, scenario| {
+        .filter_run(&features, |feature, rule, scenario| {
             let file = feature.path.as_deref().and_then(Path::file_name);
             match file.and_then(OsStr::to_str) {
                 Some(file @ ("sequencer.feature" | "offline_queue.feature")) => {
@@ -41,4 +46,15 @@ async fn main() {
 
     assert!(!result.execution_has_failed(), "BDD execution failed");
     assert!(result.passed_steps() > 0, "BDD executed no steps");
+
+    let result = queue_sqlite::QueueWorld::cucumber()
+        .fail_on_skipped()
+        .with_cli(cli::Opts::<_, _, _, cli::Empty>::default())
+        .run(features.join("queue_sqlite.feature"))
+        .await;
+    assert!(!result.execution_has_failed(), "SQLite queue BDD failed");
+    assert!(
+        result.passed_steps() > 0,
+        "SQLite queue BDD executed no steps"
+    );
 }

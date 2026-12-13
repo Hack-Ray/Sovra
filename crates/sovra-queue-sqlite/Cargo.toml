@@ -1,0 +1,11 @@
+[package]
+name = "sovra-queue-sqlite"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+sovra-protocol = { path = "../sovra-protocol" }
+sovra-queue = { path = "../sovra-queue" }

@@ -1245,8 +1245,11 @@ name = "sovra-bdd"
 version = "0.0.0"
 dependencies = [
  "cucumber",
+ "rusqlite",
  "sovra-ports",
  "sovra-protocol",
+ "sovra-queue",
+ "sovra-queue-sqlite",
  "sovra-sequencer",
  "tokio",
 ]
@@ -1277,6 +1280,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sovra-queue-sqlite"
+version = "0.0.0"
+dependencies = [
+ "rusqlite",
+ "sovra-protocol",
+ "sovra-queue",
+]
+
+[[package]]
 name = "sovra-sequencer"
 version = "0.0.0"
 dependencies = [
@@ -1290,6 +1302,7 @@ dependencies = [
  "axum",
  "rusqlite",
  "same-file",
+ "sovra-queue-sqlite",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -4,10 +4,13 @@ use std::{
 };
 
 use rusqlite::{Connection, TransactionBehavior};
+use sovra_queue_sqlite::SqliteQueue;
+
+const DEFAULT_APPLICATION_QUEUE_QUOTA: u32 = 1_000;
 
 pub struct Databases {
     _metadata: Connection,
-    _queue: Connection,
+    _queue: SqliteQueue,
 }
 
 impl Databases {
@@ -32,7 +35,7 @@ impl Databases {
         )?;
         Ok(Self {
             _metadata: metadata,
-            _queue: queue,
+            _queue: SqliteQueue::from_connection(queue, DEFAULT_APPLICATION_QUEUE_QUOTA)?,
         })
     }
 }
@@ -136,6 +139,25 @@ mod tests {
         assert_eq!(pragma_i64(&queue, "user_version"), 1);
         assert_eq!(journal_mode(&meta), "wal");
         assert_eq!(journal_mode(&queue), "wal");
+    }
+
+    #[test]
+    fn queue_schema_is_installed_only_in_the_queue_file() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        drop(Databases::open(&meta, &queue).unwrap());
+
+        for (path, expected) in [(&meta, 0_i64), (&queue, 2)] {
+            let tables: i64 = Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE name IN ('queue_application', 'queue_handshake')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(tables, expected);
+        }
     }
 
     #[test]
