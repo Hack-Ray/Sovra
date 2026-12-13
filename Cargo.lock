@@ -1284,6 +1284,7 @@ name = "sovra-queue-sqlite"
 version = "0.0.0"
 dependencies = [
  "rusqlite",
+ "sovra-ports",
  "sovra-protocol",
  "sovra-queue",
 ]

@@ -7,5 +7,6 @@ publish = false
 
 [dependencies]
 rusqlite = { version = "0.37", features = ["bundled"] }
+sovra-ports = { path = "../sovra-ports" }
 sovra-protocol = { path = "../sovra-protocol" }
 sovra-queue = { path = "../sovra-queue" }

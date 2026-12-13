@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
-use sovra_queue::{AppendError, Queue};
+use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError};
 use sovra_queue_sqlite::SqliteQueue;
 
 const GROUP: GroupId = GroupId(1);
@@ -19,11 +19,18 @@ fn envelope(sender: DeviceId, id: u128, kind: EnvelopeKind) -> Envelope {
     }
 }
 
+fn migrate_queue(connection: &Connection) {
+    connection
+        .execute_batch(concat!(
+            include_str!("../../sovra-server/migrations/queue/001_init.sql"),
+            include_str!("../../sovra-server/migrations/queue/002_entries.sql"),
+        ))
+        .unwrap();
+}
+
 fn queue(quota: u32) -> SqliteQueue {
     let connection = Connection::open_in_memory().unwrap();
-    connection
-        .pragma_update(None, "application_id", 0x5356_5155)
-        .unwrap();
+    migrate_queue(&connection);
     let mut queue = SqliteQueue::from_connection(connection, quota).unwrap();
     for device in [A, B, C] {
         queue.add_member(GROUP, device).unwrap();
@@ -36,12 +43,9 @@ fn ordered_delivery_survives_one_ack_and_dedup_survives_discard() {
     let mut q = queue(1);
     let application = envelope(A, 1, EnvelopeKind::Application);
     let handshake = envelope(A, 2, EnvelopeKind::Handshake);
-    assert_eq!(q.append(application.clone()), Ok(Seq(1)));
-    assert_eq!(q.append(handshake.clone()), Ok(Seq(2)));
-    assert_eq!(
-        q.append(envelope(A, 3, EnvelopeKind::Application)),
-        Err(AppendError::QuotaExceeded { device: B })
-    );
+    assert_eq!(q.append(application.clone()), Ok(outcome(1, &[])));
+    assert_eq!(q.append(handshake.clone()), Ok(outcome(2, &[])));
+
     assert_eq!(
         q.pending(GROUP, B, 1).unwrap(),
         [(Seq(1), application.clone())]
@@ -54,65 +58,14 @@ fn ordered_delivery_survives_one_ack_and_dedup_survives_discard() {
     q.ack(GROUP, C, Seq(2)).unwrap();
     assert_eq!(
         q.append(application),
-        Err(AppendError::Duplicate { seq: Seq(1) })
+        Err(AppendError::Duplicate {
+            outcome: outcome(1, &[])
+        })
     );
     assert_eq!(
         q.append(envelope(A, 3, EnvelopeKind::Application)),
-        Ok(Seq(3))
+        Ok(outcome(3, &[]))
     );
-}
-
-#[test]
-fn generated_append_ack_sequences_match_recipients_model() {
-    for seed in 0..16u64 {
-        let mut q = queue(1_000);
-        let mut entropy = seed;
-        let mut cursors = [0u64; 3];
-        let devices = [A, B, C];
-        let mut history = Vec::new();
-        for id in 1..=96 {
-            entropy = entropy.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let actor = ((entropy >> 32) % 3) as usize;
-            let head = history.len() as u64;
-            let selector = entropy >> 40;
-            match selector % 4 {
-                0 | 1 => {
-                    let kind = if selector.is_multiple_of(5) {
-                        EnvelopeKind::Handshake
-                    } else {
-                        EnvelopeKind::Application
-                    };
-                    let value = envelope(devices[actor], id, kind);
-                    let seq = Seq(head + 1);
-                    assert_eq!(q.append(value.clone()), Ok(seq));
-                    history.push((seq, value));
-                }
-                2 => {
-                    let upto = (entropy >> 48) % (head + 1);
-                    q.ack(GROUP, devices[actor], Seq(upto)).unwrap();
-                    cursors[actor] = cursors[actor].max(upto);
-                }
-                _ => {
-                    assert_eq!(
-                        q.ack(GROUP, devices[actor], Seq(head + 1)),
-                        Err(sovra_queue::QueueError::AckBeyondHead)
-                    );
-                }
-            }
-            for (index, device) in devices.into_iter().enumerate() {
-                let expected: Vec<_> = history
-                    .iter()
-                    .filter(|(seq, envelope)| seq.0 > cursors[index] && envelope.sender != device)
-                    .cloned()
-                    .collect();
-                let actual = q.pending(GROUP, device, 1_000).unwrap();
-                assert_eq!(
-                    actual, expected,
-                    "seed {seed}, operation {id}, device {device:?}"
-                );
-            }
-        }
-    }
 }
 
 #[test]
@@ -139,21 +92,130 @@ fn sending_does_not_acknowledge_an_older_incoming_message() {
 }
 
 #[test]
-fn recipient_quota_applies_across_groups() {
+fn cold_route_only_applies_to_full_recipient_in_this_group() {
     let mut q = queue(1);
-    let other_group = GroupId(2);
-    for member in [A, B] {
-        q.add_member(other_group, member).unwrap();
+    let other = GroupId(2);
+    for device in [A, C] {
+        q.add_member(other, device).unwrap();
     }
     q.append(envelope(A, 1, EnvelopeKind::Application)).unwrap();
-    let shared_id_in_other_group = Envelope {
-        group: other_group,
+    q.ack(GROUP, B, Seq(1)).unwrap();
+    assert_eq!(
+        q.append(envelope(A, 2, EnvelopeKind::Application)),
+        Ok(outcome(2, &[C]))
+    );
+    let another = Envelope {
+        group: other,
         ..envelope(A, 1, EnvelopeKind::Application)
     };
-    assert_eq!(
-        q.append(shared_id_in_other_group.clone()),
-        Err(AppendError::QuotaExceeded { device: B })
-    );
-    q.ack(GROUP, B, Seq(1)).unwrap();
-    assert_eq!(q.append(shared_id_in_other_group), Ok(Seq(1)));
+    assert_eq!(q.append(another), Ok(outcome(1, &[])));
+    assert_eq!(q.pending(GROUP, B, 10).unwrap()[0].0, Seq(2));
+    assert_eq!(q.pending(GROUP, C, 10).unwrap().len(), 2);
+}
+
+fn outcome(seq: u64, cold: &[DeviceId]) -> AppendOutcome {
+    AppendOutcome {
+        seq: Seq(seq),
+        cold_recipients: cold.to_vec(),
+    }
+}
+
+#[test]
+fn generated_sequences_track_join_remove_deactivate_and_cold_routes() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let devices = [A, B, C, DeviceId(u128::MAX), DeviceId(5), DeviceId(6)];
+    let quota = 2;
+    for seed in 1..=32u64 {
+        let mut q = queue(quota);
+        let mut entropy = seed;
+        let mut members = BTreeMap::from([(A, 0), (B, 0), (C, 0)]);
+        let mut deactivated = BTreeSet::new();
+        let mut history: Vec<(Seq, Envelope, Vec<DeviceId>)> = Vec::new();
+        for step in 1..=96 {
+            entropy = entropy.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let actor = devices[((entropy >> 33) % devices.len() as u64) as usize];
+            let head = history.len() as u64;
+            match (entropy >> 48) % 8 {
+                0..=2 if members.contains_key(&actor) => {
+                    let kind = if step % 5 == 0 {
+                        EnvelopeKind::Handshake
+                    } else {
+                        EnvelopeKind::Application
+                    };
+                    let payload = envelope(actor, step, kind);
+                    let cold: Vec<_> = members
+                        .iter()
+                        .filter_map(|(&device, &cursor)| {
+                            if kind != EnvelopeKind::Application || device == actor {
+                                return None;
+                            }
+                            let n = history
+                                .iter()
+                                .filter(|(seq, message, cold)| {
+                                    seq.0 > cursor
+                                        && message.sender != device
+                                        && message.kind == EnvelopeKind::Application
+                                        && !cold.contains(&device)
+                                })
+                                .count();
+                            (n >= quota as usize).then_some(device)
+                        })
+                        .collect();
+                    assert_eq!(q.append(payload.clone()), Ok(outcome(head + 1, &cold)));
+                    history.push((Seq(head + 1), payload, cold));
+                }
+                3 if members.contains_key(&actor) => {
+                    let upto = (entropy >> 55) % (head + 1);
+                    q.ack(GROUP, actor, Seq(upto)).unwrap();
+                    let cursor = members.get_mut(&actor).unwrap();
+                    *cursor = (*cursor).max(upto);
+                }
+                4 => {
+                    if deactivated.contains(&actor) {
+                        assert_eq!(
+                            q.add_member(GROUP, actor),
+                            Err(QueueError::DeviceDeactivated)
+                        );
+                    } else {
+                        q.add_member(GROUP, actor).unwrap();
+                        members.entry(actor).or_insert(head);
+                    }
+                }
+                5 => {
+                    q.remove_member(GROUP, actor).unwrap();
+                    members.remove(&actor);
+                }
+                6 if step > 70 => {
+                    q.deactivate(actor).unwrap();
+                    members.remove(&actor);
+                    deactivated.insert(actor);
+                }
+                _ if members.contains_key(&actor) => {
+                    assert_eq!(
+                        q.ack(GROUP, actor, Seq(head + 1)),
+                        Err(QueueError::AckBeyondHead)
+                    );
+                }
+                _ => {}
+            }
+            for device in devices {
+                let actual = q.pending(GROUP, device, 100);
+                if let Some(&cursor) = members.get(&device) {
+                    let expected: Vec<_> = history
+                        .iter()
+                        .filter(|(seq, message, _)| seq.0 > cursor && message.sender != device)
+                        .map(|(seq, message, _)| (*seq, message.clone()))
+                        .collect();
+                    assert_eq!(
+                        actual,
+                        Ok(expected),
+                        "seed {seed}, step {step}, device {device:?}"
+                    );
+                } else {
+                    assert_eq!(actual, Err(QueueError::NotAMember));
+                }
+            }
+        }
+    }
 }

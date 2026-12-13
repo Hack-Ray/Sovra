@@ -1,6 +1,6 @@
 mod database;
 
-use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode};
+use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
 
 use axum::{http::StatusCode, routing::get, Router};
 use database::Databases;
@@ -50,12 +50,26 @@ async fn run() -> Result<(), &'static str> {
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|_| "bind listener")?;
-    let _databases =
+    let mut databases =
         Databases::open(&config.metadata_db, &config.queue_db).map_err(|_| "initialize SQLite")?;
 
     let router = Router::new().route("/healthz", get(|| async { StatusCode::OK }));
     tracing::info!("server ready");
-    axum::serve(listener, router)
-        .await
-        .map_err(|_| "serve HTTP")
+    let serve = async {
+        axum::serve(listener, router)
+            .await
+            .map_err(|_| "serve HTTP")
+    };
+    let maintenance = async {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            tokio::task::block_in_place(|| databases.expire_queue_dedup());
+        }
+    };
+    tokio::select! {
+        result = serve => result,
+        () = maintenance => Ok(()),
+    }
 }

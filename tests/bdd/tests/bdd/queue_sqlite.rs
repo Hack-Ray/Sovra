@@ -6,7 +6,7 @@ use std::{
 use cucumber::{given, then, when};
 use rusqlite::Connection;
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
-use sovra_queue::{AppendError, Queue};
+use sovra_queue::{AppendError, AppendOutcome, Queue};
 use sovra_queue_sqlite::SqliteQueue;
 
 const A: DeviceId = DeviceId(1);
@@ -18,7 +18,8 @@ const GROUP: GroupId = GroupId(1);
 pub struct QueueWorld {
     queue: Option<SqliteQueue>,
     inspect: Option<Connection>,
-    result: Option<Result<Seq, AppendError>>,
+    result: Option<Result<AppendOutcome, AppendError>>,
+    delivered: Vec<(Seq, Envelope)>,
 }
 
 impl fmt::Debug for QueueWorld {
@@ -55,15 +56,27 @@ impl QueueWorld {
 
 #[given("SQLite 佇列已有 A、B、C 三台裝置")]
 fn seed(world: &mut QueueWorld) {
+    seed_with_quota(world, 1);
+}
+
+#[given(regex = r#"^群組 "G" 的成員裝置有 "A"、"B"、"C"$"#)]
+fn seed_offline(world: &mut QueueWorld) {
+    seed_with_quota(world, 1_000);
+}
+
+fn seed_with_quota(world: &mut QueueWorld, quota: u32) {
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
     let id = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
     let uri = format!("file:sovra-queue-bdd-{id}?mode=memory&cache=shared");
     let connection = Connection::open(&uri).unwrap();
     connection
-        .pragma_update(None, "application_id", 0x5356_5155)
+        .execute_batch(concat!(
+            include_str!("../../../../crates/sovra-server/migrations/queue/001_init.sql"),
+            include_str!("../../../../crates/sovra-server/migrations/queue/002_entries.sql"),
+        ))
         .unwrap();
     world.inspect = Some(Connection::open(uri).unwrap());
-    let mut queue = SqliteQueue::from_connection(connection, 1).unwrap();
+    let mut queue = SqliteQueue::from_connection(connection, quota).unwrap();
     for device in [A, B, C] {
         queue.add_member(GROUP, device).unwrap();
     }
@@ -93,7 +106,7 @@ fn backlog(world: &mut QueueWorld, seq: u64) {
 
 #[then(regex = r"^C 依序待收序號 (\d+) 和 (\d+)$")]
 fn ordered(world: &mut QueueWorld, first: u64, second: u64) {
-    assert_eq!(world.result, Some(Ok(Seq(second))));
+    assert_eq!(world.result, Some(Ok(outcome(second, &[]))));
     assert_eq!(world.pending_at_c(), [Seq(first), Seq(second)]);
 }
 
@@ -114,14 +127,113 @@ fn cleared(world: &mut QueueWorld) {
 fn duplicate(world: &mut QueueWorld, seq: u64) {
     assert_eq!(
         world.result,
-        Some(Err(AppendError::Duplicate { seq: Seq(seq) }))
+        Some(Err(AppendError::Duplicate {
+            outcome: outcome(seq, &[])
+        }))
     );
 }
 
 #[then("回應收件裝置容量已滿")]
 fn quota(world: &mut QueueWorld) {
-    assert_eq!(
-        world.result,
-        Some(Err(AppendError::QuotaExceeded { device: B }))
-    );
+    assert_eq!(world.result, Some(Ok(outcome(3, &[B, C]))));
+}
+
+#[given(regex = r#"^"A" 在群組 "G" 送出訊息 "m1"$"#)]
+fn first_message(world: &mut QueueWorld) {
+    world.append(1, EnvelopeKind::Application);
+    assert_eq!(world.result, Some(Ok(outcome(1, &[]))));
+}
+
+#[when(regex = r#"^"([BC])" 確認收到 "m1"$"#)]
+fn acknowledge_first(world: &mut QueueWorld, recipient: char) {
+    ack(world, recipient, 1);
+}
+
+#[then(regex = r#"^"m1" 仍保留在佇列$"#)]
+fn first_is_still_queued(world: &mut QueueWorld) {
+    backlog(world, 1);
+}
+
+#[then(regex = r#"^"m1" 可以被刪除$"#)]
+fn first_can_be_deleted(world: &mut QueueWorld) {
+    cleared(world);
+}
+
+#[given(regex = r#"^"C" 已離線 30 天$"#)]
+fn offline_device_does_not_acknowledge(world: &mut QueueWorld) {
+    assert!(world.pending_at_c().is_empty());
+}
+
+#[given(regex = r#"^期間 "A" 送出 500 則訊息與 3 個 commit$"#)]
+fn append_backlog(world: &mut QueueWorld) {
+    for seq in 1..=503 {
+        let kind = if [1, 252, 503].contains(&seq) {
+            EnvelopeKind::Handshake
+        } else {
+            EnvelopeKind::Application
+        };
+        world.append(u128::from(seq), kind);
+        assert_eq!(world.result, Some(Ok(outcome(seq, &[]))));
+    }
+}
+
+#[when(regex = r#"^"C" 重新連線$"#)]
+fn reconnect(world: &mut QueueWorld) {
+    world.delivered = world.queue().pending(GROUP, C, 1_000).unwrap();
+}
+
+#[then(regex = r#"^"C" 依序收到 3 個 commit 與 500 則訊息，沒有遺漏或重複$"#)]
+fn assert_delivered(world: &mut QueueWorld) {
+    assert_eq!(world.delivered.len(), 503);
+    for (index, (seq, envelope)) in world.delivered.iter().enumerate() {
+        let expected = index as u64 + 1;
+        assert_eq!(*seq, Seq(expected));
+        assert_eq!(envelope.id, MessageId(u128::from(expected)));
+        assert_eq!(
+            envelope.kind == EnvelopeKind::Handshake,
+            [1, 252, 503].contains(&expected)
+        );
+    }
+}
+
+#[given("每台收件裝置在此群組的一般訊息上限是 1 則")]
+fn one_message_quota(world: &mut QueueWorld) {
+    seed_with_quota(world, 1);
+}
+
+#[given(regex = r#"^"C" 已有 1 則待收訊息，"B" 已確認收到$"#)]
+fn c_full_b_free(world: &mut QueueWorld) {
+    first_message(world);
+    ack(world, 'B', 1);
+}
+
+#[when(regex = r#"^"A" 再送出一則一般訊息$"#)]
+fn append_over_quota(world: &mut QueueWorld) {
+    world.append(2, EnvelopeKind::Application);
+}
+
+#[then(regex = r#"^只有 "C" 收到需要移到冷儲存的結果$"#)]
+fn cold_only_for_full_recipient(world: &mut QueueWorld) {
+    assert_eq!(world.result, Some(Ok(outcome(2, &[C]))));
+}
+
+#[then(regex = r#"^"B" 照常待收新訊息，"C" 的新訊息仍可補收$"#)]
+fn payload_survives_handoff(world: &mut QueueWorld) {
+    assert_eq!(world.pending_at_c(), [Seq(1), Seq(2)]);
+    let pending = world.queue().pending(GROUP, B, 1).unwrap();
+    assert_eq!(pending[0].0, Seq(2));
+}
+
+#[then("commit 不受容量上限影響")]
+fn handshake_bypasses_quota(world: &mut QueueWorld) {
+    world.append(3, EnvelopeKind::Handshake);
+    assert_eq!(world.result, Some(Ok(outcome(3, &[]))));
+    assert_eq!(world.pending_at_c(), [Seq(1), Seq(2), Seq(3)]);
+}
+
+fn outcome(seq: u64, cold: &[DeviceId]) -> AppendOutcome {
+    AppendOutcome {
+        seq: Seq(seq),
+        cold_recipients: cold.to_vec(),
+    }
 }

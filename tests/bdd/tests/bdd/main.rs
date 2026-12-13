@@ -1,4 +1,3 @@
-mod offline_queue;
 mod queue_sqlite;
 mod sequencer;
 
@@ -23,7 +22,8 @@ async fn main() {
         .filter_run(&features, |feature, rule, scenario| {
             let file = feature.path.as_deref().and_then(Path::file_name);
             match file.and_then(OsStr::to_str) {
-                Some(file @ ("sequencer.feature" | "offline_queue.feature")) => {
+                Some("sequencer.feature") => true,
+                Some("offline_queue.feature") => {
                     let mut tags = feature
                         .tags
                         .iter()
@@ -31,12 +31,12 @@ async fn main() {
                         .chain(&scenario.tags);
                     if tags.any(|tag| tag == "pending") {
                         println!(
-                            "PENDING {file}:{} {}",
+                            "PENDING offline_queue.feature:{} {}",
                             scenario.position.line, scenario.name
                         );
                         false
                     } else {
-                        true
+                        false
                     }
                 }
                 _ => false,
@@ -50,7 +50,15 @@ async fn main() {
     let result = queue_sqlite::QueueWorld::cucumber()
         .fail_on_skipped()
         .with_cli(cli::Opts::<_, _, _, cli::Empty>::default())
-        .run(features.join("queue_sqlite.feature"))
+        .filter_run(&features, |feature, _, scenario| {
+            let file = feature
+                .path
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(OsStr::to_str);
+            matches!(file, Some("offline_queue.feature" | "queue_sqlite.feature"))
+                && !scenario.tags.iter().any(|tag| tag == "pending")
+        })
         .await;
     assert!(!result.execution_has_failed(), "SQLite queue BDD failed");
     assert!(
