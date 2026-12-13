@@ -26,6 +26,8 @@
 ## 認領 issue 的規則
 
 - 只做標了 `ready` 的 issue；標了 `blocked` 或相依 issue 尚未關閉的不要做。
+- 標了 `in-review` 的 issue 已經有 PR 在審查或修正，不要重新開始。
+- 標題以 `[FIX]` 開頭的 issue 是修正既有 PR：推到 issue 指定的既有分支，不要開新 PR；完成後在原 PR 留言逐項說明。
 - 一次只做一個 issue，一個 issue 對應一個 PR；PR 說明寫 `Closes #N`，並列出跑過的驗證指令與結果。
 - 開始做時在 issue 留言「開始處理」，避免重複認領。
 - 完成並合併後，把相依於它、且其他相依也都已關閉的 issue 從 `blocked` 改成 `ready`。
