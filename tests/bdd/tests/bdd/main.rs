@@ -1,3 +1,4 @@
+mod device_directory;
 mod queue_sqlite;
 mod sequencer;
 
@@ -11,6 +12,7 @@ async fn main() {
     for file in [
         "sequencer.feature",
         "offline_queue.feature",
+        "device_directory.feature",
         "queue_sqlite.feature",
     ] {
         assert!(features.join(file).is_file(), "missing BDD feature: {file}");
@@ -22,8 +24,11 @@ async fn main() {
         .filter_run(&features, |feature, rule, scenario| {
             let file = feature.path.as_deref().and_then(Path::file_name);
             match file.and_then(OsStr::to_str) {
-                Some("sequencer.feature") => true,
-                Some("offline_queue.feature") => {
+                Some(
+                    file @ ("sequencer.feature"
+                    | "offline_queue.feature"
+                    | "device_directory.feature"),
+                ) => {
                     let mut tags = feature
                         .tags
                         .iter()
@@ -31,12 +36,13 @@ async fn main() {
                         .chain(&scenario.tags);
                     if tags.any(|tag| tag == "pending") {
                         println!(
-                            "PENDING offline_queue.feature:{} {}",
+                            "PENDING {file}:{} {}",
                             scenario.position.line, scenario.name
                         );
                         false
                     } else {
-                        false
+                        // Non-pending offline_queue scenarios run in the SQLite queue world below.
+                        file != "offline_queue.feature"
                     }
                 }
                 _ => false,

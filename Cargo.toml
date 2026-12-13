@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/sovra-protocol",
     "crates/sovra-ports",
+    "crates/sovra-directory",
     "crates/sovra-queue",
     "crates/sovra-queue-sqlite",
     "crates/sovra-sequencer",

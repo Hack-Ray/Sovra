@@ -10,6 +10,7 @@ use sovra_sequencer_sqlite::{provision_registered_leaf, SqliteSequencer, REGISTR
 
 #[derive(cucumber::World, Default)]
 pub struct ScenarioWorld {
+    pub(crate) directory: crate::device_directory::Fixture,
     sequencer: Option<Box<dyn Sequencer>>,
     group: Option<GroupId>,
     commits: BTreeMap<(char, Epoch), Result<Epoch, CommitError>>,
