@@ -1,4 +1,7 @@
-use sframe::header::SframeHeader;
+use sframe::{
+    error::SframeError, frame::EncryptedFrame, header::SframeHeader, key::DecryptionKey,
+    CipherSuite,
+};
 use sovra_calls_sframe_experiment::{SFrameReceiver, SFrameSender};
 
 #[test]
@@ -16,16 +19,51 @@ fn frame_round_trip_requires_authentication() {
 }
 
 #[test]
-fn a_receiver_without_the_new_fixture_key_cannot_open_a_new_epoch_frame() {
-    let old = [0x42; 16];
-    let next = [0x24; 16];
-    let departed = SFrameReceiver::new(1, &old).unwrap();
-    let mut sender = SFrameSender::new(2, &next).unwrap();
-    let remaining = SFrameReceiver::new(2, &next).unwrap();
-    let input = b"synthetic frame after an out-of-band key change";
-    let ciphertext = sender.encrypt(input).unwrap();
-    assert!(departed.decrypt(&ciphertext).is_err());
-    assert_eq!(remaining.decrypt(&ciphertext).unwrap(), input);
+fn old_key_fails_authentication_with_an_unchanged_or_rotated_kid() {
+    let old_kid = 1;
+    let old_key = [0x42; 16];
+    let new_key = [0x24; 16];
+    let input = b"synthetic frame with the new fixture key";
+    let mut before_rotation = SFrameSender::new(old_kid, &old_key).unwrap();
+    let before_rotation = before_rotation.encrypt(input).unwrap();
+    assert_eq!(
+        SFrameReceiver::new(old_kid, &old_key)
+            .unwrap()
+            .decrypt(&before_rotation)
+            .unwrap(),
+        input
+    );
+
+    for frame_kid in [old_kid, 2] {
+        let mut sender = SFrameSender::new(frame_kid, &new_key).unwrap();
+        let ciphertext = sender.encrypt(input).unwrap();
+        let parsed = EncryptedFrame::try_new(&ciphertext).unwrap();
+        assert_eq!(parsed.header().key_id(), u64::from(frame_kid));
+        let old_key_at_frame_kid = DecryptionKey::derive_from(
+            CipherSuite::AesGcm128Sha256,
+            u64::from(frame_kid),
+            &old_key,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            parsed.decrypt(&old_key_at_frame_kid),
+            Err(SframeError::DecryptionFailure)
+        ));
+        assert_eq!(
+            SFrameReceiver::new(frame_kid, &old_key)
+                .unwrap()
+                .decrypt(&ciphertext),
+            Err("SFrame authentication failed".to_owned())
+        );
+        assert_eq!(
+            SFrameReceiver::new(frame_kid, &new_key)
+                .unwrap()
+                .decrypt(&ciphertext)
+                .unwrap(),
+            input
+        );
+    }
 }
 
 #[test]

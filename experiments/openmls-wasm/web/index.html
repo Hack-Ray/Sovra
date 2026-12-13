@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<title>Sovra MLS 瀏覽器驗證</title>
+<body>
+<main>
+  <h1>Sovra MLS 瀏覽器驗證</h1>
+  <p>本機實驗。請先開啟 <a href="?device=alice" target="_blank">Alice</a> 和 <a href="?device=bob" target="_blank">Bob</a> 分頁。</p>
+  <h2 id="device"></h2>
+  <ol>
+    <li>在 Bob 分頁按「發布 KeyPackage」。</li>
+    <li>在 Alice 分頁按「建立群組」。</li>
+    <li>在 Bob 分頁按「加入群組」。</li>
+    <li>在任一分頁輸入文字後按「傳送」，再於對方分頁按「接收」。</li>
+    <li>在任一分頁按「建立 commit」，再於對方分頁按「套用 commit」。</li>
+  </ol>
+  <div>
+    <button type="button" data-op="publishKeyPackage">發布 KeyPackage</button>
+    <button type="button" data-op="createGroup">建立群組</button>
+    <button type="button" data-op="join">加入群組</button>
+    <button type="button" data-op="createCommit">建立 commit</button>
+    <button type="button" data-op="applyCommit">套用 commit</button>
+  </div>
+  <p>
+    <label>測試訊息 <input id="message" maxlength="1024"></label>
+    <button type="button" data-op="send">傳送</button>
+    <button type="button" data-op="receive">接收</button>
+  </p>
+  <output id="result" aria-live="polite"></output>
+</main>
+<script type="module" src="./main.js"></script>
+</body>
+</html>

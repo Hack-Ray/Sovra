@@ -1,6 +1,7 @@
 # language: zh-TW
 功能: 通話媒體在端點加密
 
+  # 從 experiments/calls-sframe 執行 npm --prefix browser test -- --protocol-only
   場景: 瀏覽器 WASM 驗證 SFrame 框架
     假如瀏覽器載入 SFrame WASM
     當同一軌道連續加密相同測試資料
