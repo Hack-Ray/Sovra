@@ -1423,7 +1423,6 @@ version = "0.0.0"
 dependencies = [
  "cucumber",
  "ed25519-dalek",
- "sovra-device-signatures",
  "sovra-directory",
  "sovra-ports",
  "sovra-protocol",
@@ -1439,18 +1438,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "sovra-device-signatures"
-version = "0.0.0"
-dependencies = [
- "ed25519-dalek",
- "sovra-ports",
-]
-
-[[package]]
 name = "sovra-directory"
 version = "0.0.0"
 dependencies = [
- "sovra-ports",
+ "ed25519-dalek",
+ "getrandom",
  "sovra-protocol",
 ]
 

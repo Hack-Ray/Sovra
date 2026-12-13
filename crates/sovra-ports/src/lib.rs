@@ -30,8 +30,3 @@ impl Clock for SystemClock {
             .unwrap_or(0)
     }
 }
-
-/// Verifies a signature over the exact bytes provided by the directory.
-pub trait DeviceSignatureVerifier {
-    fn verify(&self, public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool;
-}

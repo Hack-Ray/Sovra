@@ -1,7 +1,18 @@
-use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
+mod device_log;
+mod packages;
 
-use sovra_ports::DeviceSignatureVerifier;
+use std::{collections::BTreeMap, fmt};
+
+use ed25519_dalek::{Signature, VerifyingKey};
 use sovra_protocol::DeviceId;
+
+use device_log::DeviceLog;
+use packages::Packages;
+
+pub use device_log::{
+    Approval, Device, DeviceEvent, Enrollment, LogSeq, Revocation, VerifiedDeviceLog,
+};
+pub use packages::{KeyPackage, PackageKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AccountId(pub u128);
@@ -9,157 +20,157 @@ pub struct AccountId(pub u128);
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct PersonaId(pub u128);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Device {
-    pub id: DeviceId,
-    pub signing_key: [u8; 32],
-}
-
-impl Device {
-    pub fn enrollment_message(self, persona: PersonaId) -> Vec<u8> {
-        [
-            b"sovra/device-enrollment/v1:".as_slice(),
-            &persona.0.to_be_bytes(),
-            &self.id.0.to_be_bytes(),
-            &self.signing_key,
-        ]
-        .concat()
-    }
-}
-
-#[derive(Debug)]
-pub struct Approval {
-    pub device: DeviceId,
-    pub signature: [u8; 64],
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct KeyPackage {
-    pub id: u128,
-    pub bytes: Vec<u8>,
-    pub signature: [u8; 64],
-}
-
-impl KeyPackage {
-    pub fn signing_message(&self, persona: PersonaId, device: DeviceId) -> Vec<u8> {
-        [
-            b"sovra/key-package/v1:".as_slice(),
-            &persona.0.to_be_bytes(),
-            &device.0.to_be_bytes(),
-            &self.id.to_be_bytes(),
-            &self.bytes,
-        ]
-        .concat()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DirectoryError {
-    Forbidden,
-    Duplicate,
-    InvalidSignature,
-}
-
-#[derive(Debug)]
-struct RegisteredDevice {
+/// Commit to a server-generated persona ID before the device signs its proof.
+pub struct PersonaBootstrap {
+    owner: AccountId,
     persona: PersonaId,
-    device: Device,
-    packages: BTreeMap<u128, KeyPackage>,
-    spent_packages: BTreeSet<u128>,
 }
 
-impl RegisteredDevice {
-    fn new(persona: PersonaId, device: Device) -> Self {
-        Self {
-            persona,
-            device,
-            packages: BTreeMap::new(),
-            spent_packages: BTreeSet::new(),
-        }
+impl PersonaBootstrap {
+    pub fn persona(&self) -> PersonaId {
+        self.persona
     }
 }
 
-/// Reference directory for one process. The caller must supply account IDs
-/// from verified authentication, never directly from a request.
-#[derive(Debug)]
-pub struct Directory<V> {
-    verifier: V,
-    personas: BTreeMap<PersonaId, AccountId>,
-    devices: BTreeMap<DeviceId, RegisteredDevice>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DirectoryError;
+
+/// The account ID comes from the session. The directory validates the claimed
+/// requester persona belongs to that account before consuming any package.
+#[derive(Clone, Copy)]
+pub struct Requester {
+    pub account: AccountId,
+    pub persona: PersonaId,
 }
 
-impl<V: DeviceSignatureVerifier> Directory<V> {
-    pub fn new(verifier: V) -> Self {
-        Self {
-            verifier,
-            personas: BTreeMap::new(),
-            devices: BTreeMap::new(),
-        }
+struct Persona {
+    owner: AccountId,
+    root: Device,
+    log: DeviceLog,
+}
+
+/// Reference directory for one process. Account IDs must come from verified
+/// authentication, never directly from a request.
+#[derive(Default)]
+pub struct Directory {
+    personas: BTreeMap<PersonaId, Persona>,
+    device_personas: BTreeMap<DeviceId, PersonaId>,
+    packages: BTreeMap<DeviceId, Packages>,
+}
+
+impl fmt::Debug for Directory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Directory").finish_non_exhaustive()
+    }
+}
+
+impl Directory {
+    pub fn prepare_persona(&self, account: AccountId) -> Result<PersonaBootstrap, DirectoryError> {
+        let mut bytes = [0_u8; 16];
+        getrandom::getrandom(&mut bytes).map_err(|_| DirectoryError)?;
+        Ok(PersonaBootstrap {
+            owner: account,
+            persona: PersonaId(u128::from_be_bytes(bytes)),
+        })
     }
 
     pub fn register_first_device(
         &mut self,
         account: AccountId,
-        persona: PersonaId,
+        bootstrap: PersonaBootstrap,
         device: Device,
-        proof_of_possession: [u8; 64],
+        possession_sig: [u8; 64],
     ) -> Result<(), DirectoryError> {
-        let Entry::Vacant(persona_slot) = self.personas.entry(persona) else {
-            return Err(DirectoryError::Duplicate);
-        };
-        let Entry::Vacant(device_slot) = self.devices.entry(device.id) else {
-            return Err(DirectoryError::Duplicate);
-        };
-        if !self.verifier.verify(
-            &device.signing_key,
-            &device.enrollment_message(persona),
-            &proof_of_possession,
-        ) {
-            return Err(DirectoryError::InvalidSignature);
+        if account != bootstrap.owner {
+            return Err(DirectoryError);
         }
-        persona_slot.insert(account);
-        device_slot.insert(RegisteredDevice::new(persona, device));
+        let persona = bootstrap.persona;
+        let mut log = DeviceLog::empty();
+        log.apply(
+            persona,
+            device,
+            DeviceEvent::Enrolled(Enrollment {
+                device,
+                approval: None,
+                possession_sig,
+                log_seq: 1,
+            }),
+        )?;
+        if self.personas.contains_key(&persona) || self.device_personas.contains_key(&device.id) {
+            return Err(DirectoryError);
+        }
+
+        self.personas.insert(
+            persona,
+            Persona {
+                owner: account,
+                root: device,
+                log,
+            },
+        );
+        self.device_personas.insert(device.id, persona);
         Ok(())
+    }
+
+    pub fn next_log_seq(
+        &self,
+        account: AccountId,
+        persona: PersonaId,
+    ) -> Result<LogSeq, DirectoryError> {
+        self.owned(account, persona)?.log.next_seq()
     }
 
     pub fn enroll_device(
         &mut self,
         account: AccountId,
         persona: PersonaId,
-        device: Device,
-        proof_of_possession: [u8; 64],
-        approval: Approval,
+        record: Enrollment,
     ) -> Result<(), DirectoryError> {
-        if self.personas.get(&persona) != Some(&account) {
-            return Err(DirectoryError::Forbidden);
+        let persona_record = self
+            .personas
+            .get_mut(&persona)
+            .filter(|record| record.owner == account)
+            .ok_or(DirectoryError)?;
+
+        // Verify the signed evidence before checking global device ID reuse.
+        persona_record
+            .log
+            .verify_enrollment(persona, persona_record.root, record)?;
+        if self.device_personas.contains_key(&record.device.id) {
+            return Err(DirectoryError);
         }
-        let signer = self
-            .devices
-            .get(&approval.device)
-            .filter(|record| record.persona == persona)
-            .ok_or(DirectoryError::Forbidden)?;
-        let message = device.enrollment_message(persona);
-        if !self
-            .verifier
-            .verify(&signer.device.signing_key, &message, &approval.signature)
-            || !self
-                .verifier
-                .verify(&device.signing_key, &message, &proof_of_possession)
-        {
-            return Err(DirectoryError::InvalidSignature);
-        }
-        let Entry::Vacant(slot) = self.devices.entry(device.id) else {
-            return Err(DirectoryError::Duplicate);
-        };
-        slot.insert(RegisteredDevice::new(persona, device));
+        persona_record.log.commit_enrollment(record);
+        self.device_personas.insert(record.device.id, persona);
         Ok(())
     }
 
+    pub fn revoke_device(
+        &mut self,
+        account: AccountId,
+        persona: PersonaId,
+        record: Revocation,
+    ) -> Result<(), DirectoryError> {
+        let persona_record = self
+            .personas
+            .get_mut(&persona)
+            .filter(|record| record.owner == account)
+            .ok_or(DirectoryError)?;
+        persona_record
+            .log
+            .apply(persona, persona_record.root, DeviceEvent::Revoked(record))?;
+        self.packages.remove(&record.device);
+        Ok(())
+    }
+
+    pub fn device_log(&self, persona: PersonaId) -> Result<&[DeviceEvent], DirectoryError> {
+        self.personas
+            .get(&persona)
+            .map(|record| record.log.events.as_slice())
+            .ok_or(DirectoryError)
+    }
+
     pub fn device(&self, persona: PersonaId, device: DeviceId) -> Option<Device> {
-        self.devices
-            .get(&device)
-            .filter(|record| record.persona == persona)
-            .map(|record| record.device)
+        self.personas.get(&persona)?.log.active(device)
     }
 
     pub fn upload_key_package(
@@ -169,40 +180,37 @@ impl<V: DeviceSignatureVerifier> Directory<V> {
         device: DeviceId,
         package: KeyPackage,
     ) -> Result<(), DirectoryError> {
-        if self.personas.get(&persona) != Some(&account) {
-            return Err(DirectoryError::Forbidden);
-        }
-        let registered = self
-            .devices
-            .get_mut(&device)
-            .filter(|record| record.persona == persona)
-            .ok_or(DirectoryError::Forbidden)?;
-        if !self.verifier.verify(
-            &registered.device.signing_key,
-            &package.signing_message(persona, device),
-            &package.signature,
-        ) {
-            return Err(DirectoryError::InvalidSignature);
-        }
-        if registered.spent_packages.contains(&package.id) {
-            return Err(DirectoryError::Duplicate);
-        }
-        let Entry::Vacant(slot) = registered.packages.entry(package.id) else {
-            return Err(DirectoryError::Duplicate);
-        };
-        slot.insert(package);
-        Ok(())
+        let target = self
+            .owned(account, persona)?
+            .log
+            .active(device)
+            .ok_or(DirectoryError)?;
+        package.verify_signature(persona, target)?;
+        self.packages.entry(device).or_default().upload(package)
     }
 
-    /// Consumes one package, leaving its ID used so the same signed package
-    /// cannot be replayed. Call only after authorizing the requester separately.
-    pub fn take_key_package(&mut self, persona: PersonaId, device: DeviceId) -> Option<KeyPackage> {
-        let registered = self
-            .devices
-            .get_mut(&device)
-            .filter(|record| record.persona == persona)?;
-        let (id, package) = registered.packages.pop_first()?;
-        registered.spent_packages.insert(id);
-        Some(package)
+    pub fn take_key_package(
+        &mut self,
+        requester: Requester,
+        persona: PersonaId,
+        device: DeviceId,
+    ) -> Result<Option<KeyPackage>, DirectoryError> {
+        self.owned(requester.account, requester.persona)?;
+        self.device(persona, device).ok_or(DirectoryError)?;
+        Ok(self.packages.get_mut(&device).and_then(Packages::take))
     }
+
+    fn owned(&self, account: AccountId, persona: PersonaId) -> Result<&Persona, DirectoryError> {
+        self.personas
+            .get(&persona)
+            .filter(|record| record.owner == account)
+            .ok_or(DirectoryError)
+    }
+}
+
+fn verify(public_key: [u8; 32], message: &[u8], signature: [u8; 64]) -> bool {
+    VerifyingKey::from_bytes(&public_key).is_ok_and(|key| {
+        key.verify_strict(message, &Signature::from_bytes(&signature))
+            .is_ok()
+    })
 }
