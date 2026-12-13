@@ -23,6 +23,14 @@
 - **擴充點**：已知會有第二種實作的地方（傳輸、冷儲存、推播、agent、憑證、備份、時間）一律經 port；新功能加 adapter，不改 domain。沒有第二種實作也不需替身的地方不要建 port。
 - **BDD**：先在 `features/` 寫 Gherkin 情境（繁體中文），再實作；PR 必須讓對應情境通過。domain 情境用 in-memory adapter 與假時鐘執行。
 
+## 認領 issue 的規則
+
+- 只做標了 `ready` 的 issue；標了 `blocked` 或相依 issue 尚未關閉的不要做。
+- 一次只做一個 issue，一個 issue 對應一個 PR；PR 說明寫 `Closes #N`，並列出跑過的驗證指令與結果。
+- 開始做時在 issue 留言「開始處理」，避免重複認領。
+- 完成並合併後，把相依於它、且其他相依也都已關閉的 issue 從 `blocked` 改成 `ready`。
+- 規格不清或與 ADR 衝突時，不要自行猜測：在 issue 留言提問並停止。
+
 ## 開發流程
 
 - 依 engineering-workflow：SPEC → CHALLENGE → BUILD → BREAK → VERIFY → DELIVER；加密、佇列、sequencer、權限相關變更一律走 Strict。
