@@ -40,13 +40,18 @@ pub struct MembershipChange<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CommitError {
-    Conflict { current: Epoch },
+    Conflict {
+        current: Epoch,
+    },
     UnknownGroup,
     AlreadyExists,
     NotAMember,
     InvalidMembershipChange,
     InvalidInitialMembership,
     UnregisteredLeaf,
+    /// The sender is still on the roster but no longer registered, as after a
+    /// revocation. Another member has to remove it.
+    UnregisteredSender,
     LeafLimitExceeded,
     ExecutorLimitExceeded,
     EpochExhausted,
@@ -139,6 +144,10 @@ impl Membership {
         )
     }
 
+    pub fn contains(&self, device: DeviceId) -> bool {
+        self.0.contains_key(&device)
+    }
+
     pub fn recipients(&self, sender: DeviceId) -> Result<Vec<DeviceId>, CommitError> {
         self.require_member(sender)?;
         Ok(self
@@ -194,6 +203,11 @@ impl InMemorySequencer {
             ..Self::default()
         }
     }
+
+    /// Drop a device from the registry. Rosters change only through a commit.
+    pub fn retire(&mut self, device: DeviceId) {
+        self.registry.remove(&device);
+    }
 }
 
 impl Sequencer for InMemorySequencer {
@@ -225,6 +239,9 @@ impl Sequencer for InMemorySequencer {
             .groups
             .get_mut(&group)
             .ok_or(CommitError::UnknownGroup)?;
+        if membership.contains(sender) && !self.registry.contains_key(&sender) {
+            return Err(CommitError::UnregisteredSender);
+        }
         let next = membership.next_epoch(*epoch, seen, sender)?;
         let add = resolve(&self.registry, change.add)?;
         let updated = membership.with_change(&add, change.remove, self.limits)?;
@@ -316,6 +333,35 @@ mod tests {
             Ok(Epoch(3))
         );
         assert_eq!(sequencer.recipients(GROUP, A), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_retired_sender_cannot_commit_but_can_be_removed() {
+        let registry = [A, B].map(|device| Leaf {
+            device,
+            kind: LeafKind::Member,
+        });
+        let mut sequencer = InMemorySequencer::new(MembershipLimits::default(), registry);
+        sequencer.create_group(GROUP, A, &[A, B]).unwrap();
+        sequencer.retire(B);
+        for seen in [Epoch(0), Epoch(7)] {
+            assert_eq!(
+                sequencer.accept_commit(GROUP, seen, B, MembershipChange::default()),
+                Err(CommitError::UnregisteredSender)
+            );
+        }
+        assert_eq!(
+            sequencer.accept_commit(
+                GROUP,
+                Epoch(0),
+                A,
+                MembershipChange {
+                    add: &[],
+                    remove: &[B]
+                }
+            ),
+            Ok(Epoch(1))
+        );
     }
 
     #[test]

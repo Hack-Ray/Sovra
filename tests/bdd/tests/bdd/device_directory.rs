@@ -6,8 +6,10 @@ use sovra_directory::{
     VerifiedDeviceLog,
 };
 use sovra_directory_sqlite::SqliteDirectory;
-use sovra_protocol::{DeviceId, GroupId};
-use sovra_sequencer::{CommitError, Leaf, LeafKind, MembershipLimits, Sequencer as _};
+use sovra_protocol::{DeviceId, Epoch, GroupId};
+use sovra_sequencer::{
+    CommitError, Leaf, LeafKind, MembershipChange, MembershipLimits, Sequencer as _,
+};
 use sovra_sequencer_sqlite::{provision_registered_leaf, SqliteSequencer};
 use sovra_server::registry::open_directory;
 
@@ -954,4 +956,40 @@ fn enrollment_rolled_back(world: &mut ScenarioWorld) {
     assert_eq!(world.directory.last, Some(Err(DirectoryError)));
     let (dir, persona) = world.directory.persistent.as_ref().unwrap();
     assert_eq!(reopen_directory(dir).device_log(*persona).unwrap().len(), 1);
+}
+
+fn key_update(dir: &tempfile::TempDir, seen: Epoch, sender: u8) -> Result<Epoch, CommitError> {
+    server_sequencer(dir).accept_commit(GroupId(1), seen, id(sender), MembershipChange::default())
+}
+
+#[then("該裝置對既有群組送出的 commit 被拒絕且 epoch 不變")]
+fn revoked_cannot_commit(world: &mut ScenarioWorld) {
+    let (dir, _) = world.directory.persistent.as_ref().unwrap();
+    assert_eq!(
+        key_update(dir, Epoch(0), OTHER),
+        Err(CommitError::UnregisteredSender)
+    );
+    // A commit built at epoch 0 is still current, so nothing advanced.
+    assert_eq!(key_update(dir, Epoch(0), ROOT), Ok(Epoch(1)));
+}
+
+#[then("根裝置可以送出移除該裝置的 commit")]
+fn root_removes_revoked(world: &mut ScenarioWorld) {
+    let (dir, _) = world.directory.persistent.as_ref().unwrap();
+    let change = MembershipChange {
+        add: &[],
+        remove: &[id(OTHER)],
+    };
+    assert_eq!(
+        server_sequencer(dir).accept_commit(GroupId(1), Epoch(0), id(ROOT), change),
+        Ok(Epoch(1))
+    );
+    assert_eq!(
+        key_update(dir, Epoch(1), OTHER),
+        Err(CommitError::NotAMember)
+    );
+    assert_eq!(
+        server_sequencer(dir).recipients(GroupId(1), id(ROOT)),
+        Ok(vec![])
+    );
 }

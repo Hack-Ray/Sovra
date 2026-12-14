@@ -117,6 +117,7 @@ fn failed_leaf_insert_rolls_back_epoch_and_prior_leaf_delete() {
 fn epoch_does_not_overflow_sqlite_integer() {
     let connection = Connection::open_in_memory().unwrap();
     install_schema(&connection);
+    provision_registered_leaf(&connection, member(SENDER.0)).unwrap();
     connection
         .execute(
             "INSERT INTO groups VALUES (?1, ?2)",
