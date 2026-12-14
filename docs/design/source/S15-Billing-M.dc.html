@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>團隊方案與帳單・Mobile</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+TC:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+:root{--bg:#FFFFFF;--surface:#FFFFFF;--subtle:#F8FAFC;--muted:#F1F5F9;--border:#E2E8F0;--border-strong:#CBD5E1;--fg:#0F172A;--fg-2:#1E293B;--fg-muted:#475569;--on-dark-muted:#CBD5E1;--primary:#2563EB;--primary-strong:#1D4ED8;--primary-soft:#EFF6FF;--primary-border:#BFDBFE;--on-primary:#FFFFFF;--ring:#2563EB;--online:#059669;--persona-private:#475569;--qr-bg:#FFFFFF;--qr-fg:#0F172A;--notif-bg:#0F172A;--notif-border:#0F172A;--notif-fg:#FFFFFF;--notif-muted:#CBD5E1;--notif-chip:#1E293B}
+:root{--success-bg:#ECFDF5;--success-fg:#047857;--warn-bg:#FFFBEB;--warn-border:#FDE68A;--warn-fg:#92400E;--danger:#DC2626;--danger-bg:#FEF2F2;--danger-border:#FECACA;--danger-fg:#B91C1C;--violet-bg:#F5F3FF;--violet-fg:#6D28D9}
+:root{--av-blue-bg:#DBEAFE;--av-blue-fg:#1E40AF;--av-indigo-bg:#E0E7FF;--av-indigo-fg:#3730A3;--av-amber-bg:#FEF3C7;--av-amber-fg:#92400E;--av-violet-bg:#EDE9FE;--av-violet-fg:#5B21B6;--av-emerald-bg:#D1FAE5;--av-emerald-fg:#065F46;--av-slate-bg:#E2E8F0;--av-slate-fg:#334155;--av-rose-bg:#FCE7F3;--av-rose-fg:#9D174D}
+.dk{color-scheme:dark;--bg:#0F172A;--surface:#141E33;--subtle:#0B1120;--muted:#1E293B;--border:#263247;--border-strong:#3A4A63;--fg:#E2E8F0;--fg-2:#CBD5E1;--fg-muted:#94A3B8;--on-dark-muted:#334155;--primary:#60A5FA;--primary-strong:#93C5FD;--primary-soft:#172554;--primary-border:#1E3A8A;--on-primary:#0B1120;--ring:#93C5FD;--online:#34D399;--persona-private:#94A3B8;--qr-bg:#FFFFFF;--qr-fg:#0F172A;--notif-bg:#263247;--notif-border:#3A4A63;--notif-fg:#F1F5F9;--notif-muted:#CBD5E1;--notif-chip:#334155}
+.dk{--success-bg:#052E1F;--success-fg:#6EE7B7;--warn-bg:#2D1F06;--warn-border:#5B4210;--warn-fg:#FCD34D;--danger:#F87171;--danger-bg:#3A1414;--danger-border:#7F1D1D;--danger-fg:#FCA5A5;--violet-bg:#2A1F4D;--violet-fg:#C4B5FD}
+.dk{--av-blue-bg:#1E3A8A;--av-blue-fg:#BFDBFE;--av-indigo-bg:#312E81;--av-indigo-fg:#C7D2FE;--av-amber-bg:#78350F;--av-amber-fg:#FDE68A;--av-violet-bg:#4C1D95;--av-violet-fg:#DDD6FE;--av-emerald-bg:#064E3B;--av-emerald-fg:#A7F3D0;--av-slate-bg:#334155;--av-slate-fg:#E2E8F0;--av-rose-bg:#831843;--av-rose-fg:#FBCFE8}
+body{margin:0;background:var(--bg)}
+input,textarea{background:var(--surface);color:var(--fg)}
+a{color:var(--primary-strong);text-underline-offset:2px}a:hover{color:var(--primary)}
+:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+h1,h2,h3{margin:0;font-weight:600;letter-spacing:-.01em}p{margin:0}
+.b{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;line-height:16px;padding:3px 8px;border-radius:6px;white-space:nowrap}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 16px;border-radius:8px;font:inherit;font-size:15px;font-weight:500;cursor:pointer;border:1px solid var(--border-strong);background:var(--surface);color:var(--fg);text-decoration:none;box-sizing:border-box;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
+.btn:hover{color:var(--fg);background:var(--subtle)}.btn:disabled{cursor:not-allowed}
+.pri,.pri:hover{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}.pri:hover{background:var(--primary-strong)}
+.chip{font:inherit;font-size:13px;font-weight:500;min-height:32px;padding:0 12px;border-radius:8px;cursor:pointer;border:1px solid var(--border);background:var(--surface);color:var(--fg-muted);transition:background-color .15s ease}
+.row{display:flex;gap:12px;align-items:center;padding:10px 12px;border-radius:8px;text-decoration:none;color:var(--fg);transition:background-color .15s ease}.row:hover{color:var(--fg);background:var(--subtle)}
+.mono{font-family:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.cap{font-size:13px;color:var(--fg-muted)}
+input:focus,textarea:focus{outline:none;border-color:var(--primary)!important;box-shadow:0 0 0 3px var(--primary-border)}
+.sw{position:relative;display:inline-block;width:44px;height:24px;flex:0 0 44px}
+.sw input{position:absolute;inset:-10px 0;margin:0;opacity:0;cursor:pointer}
+.sw i{position:absolute;inset:0;border-radius:999px;background:var(--border-strong);pointer-events:none;transition:background-color .15s ease}
+.sw i:after{content:'';position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--surface);transition:transform .15s ease}
+.sw input:checked+i{background:var(--primary)}.sw input:checked+i:after{transform:translateX(20px)}
+.sw input:focus-visible+i{outline:2px solid var(--ring);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</helmet>
+<div style="width:390px;height:844px;overflow:hidden;position:relative;display:flex;flex-direction:column;box-sizing:border-box;font-family:Inter,'Noto Sans TC','Noto Sans CJK TC',system-ui,sans-serif;font-size:16px;line-height:1.5;color:var(--fg);background:var(--subtle)">
+<header style="background:var(--surface);border-bottom:1px solid var(--border);padding:8px 12px;display:flex;align-items:center;gap:6px">
+<a href="S14-Notify-M.dc.html" aria-label="返回設定" style="color:var(--fg);width:44px;height:44px;display:flex;align-items:center;justify-content:center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
+<h1 style="font-size:16px;flex:1">方案與帳單</h1>
+</header>
+<div style="flex:1;padding:14px;display:flex;flex-direction:column;gap:12px;overflow:hidden">
+<article style="background:var(--surface);border:1.5px solid var(--primary);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:8px">
+<div style="display:flex;align-items:center;gap:8px"><h2 style="font-size:17px;flex:1">團隊・Sovra 開發組</h2><span class="b" style="background:var(--primary);color:var(--on-primary)">目前方案</span></div>
+<p style="font-size:20px;font-weight:700">[每人每月價格]</p>
+<dl style="margin:0;display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:13px">
+<dt class="cap">座位</dt><dd style="margin:0">18 / 20 人</dd>
+<dt class="cap">下次扣款</dt><dd style="margin:0">2027/01/01・[金額]</dd>
+<dt class="cap">付款方式</dt><dd style="margin:0">[付款方式]</dd>
+</dl>
+<p class="cap" style="font-size:12px">包含共用執行器管理、任務合約範本、管理員功能。</p>
+<div style="display:flex;gap:8px"><button class="btn" style="flex:1;min-height:44px">調整人數</button><button class="btn" style="flex:1;min-height:44px">更換付款</button></div>
+</article>
+<div style="display:grid;grid-template-columns:repeat(2, minmax(0, 1fr));gap:10px">
+<article style="background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:4px"><b>個人免費</b><p class="cap">2 個角色、E2EE、自帶 agent</p></article>
+<article style="background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:4px"><b>個人付費</b><p class="cap">更多角色、附件與群組上限</p><p style="font-size:13px;font-weight:700">[每月價格]</p></article>
+</div>
+<section style="background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:4px 14px;font-size:13px">
+<h2 style="font-size:14px;padding:10px 0 4px">帳單紀錄</h2>
+<div style="display:flex;align-items:center;gap:8px;min-height:44px;border-top:1px solid var(--border)"><span style="flex:1">2026/12/01・18 人</span><span>[金額]</span><span class="b" style="background:var(--success-bg);color:var(--success-fg)">已付款</span></div>
+<div style="display:flex;align-items:center;gap:8px;min-height:44px;border-top:1px solid var(--border)"><span style="flex:1">2026/11/01・15 人</span><span>[金額]</span><span class="b" style="background:var(--success-bg);color:var(--success-fg)">已付款</span></div>
+</section>
+<p class="cap" style="font-size:12px">帳單只掛在帳號上，不會出現在任何角色資料裡。</p>
+</div>
+<nav aria-label="主選單" style="margin-top:auto;height:64px;flex:0 0 64px;border-top:1px solid var(--border);background:var(--surface);display:grid;grid-template-columns:repeat(4, minmax(0, 1fr))"><a href="S04-ChatList-M.dc.html" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:400;text-decoration:none;color:var(--fg-muted)"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>聊天</a><a href="S09-Tasks-M.dc.html" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:400;text-decoration:none;color:var(--fg-muted)"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 12l3 3 5-6"/></svg>任務</a><a href="S12-Agents-M.dc.html" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:400;text-decoration:none;color:var(--fg-muted)"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/></svg>Agent</a><a href="S14-Notify-M.dc.html" aria-current="page" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:600;text-decoration:none;color:var(--primary-strong)"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg>設定</a></nav>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

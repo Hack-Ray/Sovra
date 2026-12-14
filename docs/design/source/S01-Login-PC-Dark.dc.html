@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>登入與建立第一個角色・PC（深色）</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+TC:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+:root{--bg:#FFFFFF;--surface:#FFFFFF;--subtle:#F8FAFC;--muted:#F1F5F9;--border:#E2E8F0;--border-strong:#CBD5E1;--fg:#0F172A;--fg-2:#1E293B;--fg-muted:#475569;--on-dark-muted:#CBD5E1;--primary:#2563EB;--primary-strong:#1D4ED8;--primary-soft:#EFF6FF;--primary-border:#BFDBFE;--on-primary:#FFFFFF;--ring:#2563EB;--online:#059669;--persona-private:#475569;--qr-bg:#FFFFFF;--qr-fg:#0F172A;--notif-bg:#0F172A;--notif-border:#0F172A;--notif-fg:#FFFFFF;--notif-muted:#CBD5E1;--notif-chip:#1E293B}
+:root{--success-bg:#ECFDF5;--success-fg:#047857;--warn-bg:#FFFBEB;--warn-border:#FDE68A;--warn-fg:#92400E;--danger:#DC2626;--danger-bg:#FEF2F2;--danger-border:#FECACA;--danger-fg:#B91C1C;--violet-bg:#F5F3FF;--violet-fg:#6D28D9}
+:root{--av-blue-bg:#DBEAFE;--av-blue-fg:#1E40AF;--av-indigo-bg:#E0E7FF;--av-indigo-fg:#3730A3;--av-amber-bg:#FEF3C7;--av-amber-fg:#92400E;--av-violet-bg:#EDE9FE;--av-violet-fg:#5B21B6;--av-emerald-bg:#D1FAE5;--av-emerald-fg:#065F46;--av-slate-bg:#E2E8F0;--av-slate-fg:#334155;--av-rose-bg:#FCE7F3;--av-rose-fg:#9D174D}
+.dk{color-scheme:dark;--bg:#0F172A;--surface:#141E33;--subtle:#0B1120;--muted:#1E293B;--border:#263247;--border-strong:#3A4A63;--fg:#E2E8F0;--fg-2:#CBD5E1;--fg-muted:#94A3B8;--on-dark-muted:#334155;--primary:#60A5FA;--primary-strong:#93C5FD;--primary-soft:#172554;--primary-border:#1E3A8A;--on-primary:#0B1120;--ring:#93C5FD;--online:#34D399;--persona-private:#94A3B8;--qr-bg:#FFFFFF;--qr-fg:#0F172A;--notif-bg:#263247;--notif-border:#3A4A63;--notif-fg:#F1F5F9;--notif-muted:#CBD5E1;--notif-chip:#334155}
+.dk{--success-bg:#052E1F;--success-fg:#6EE7B7;--warn-bg:#2D1F06;--warn-border:#5B4210;--warn-fg:#FCD34D;--danger:#F87171;--danger-bg:#3A1414;--danger-border:#7F1D1D;--danger-fg:#FCA5A5;--violet-bg:#2A1F4D;--violet-fg:#C4B5FD}
+.dk{--av-blue-bg:#1E3A8A;--av-blue-fg:#BFDBFE;--av-indigo-bg:#312E81;--av-indigo-fg:#C7D2FE;--av-amber-bg:#78350F;--av-amber-fg:#FDE68A;--av-violet-bg:#4C1D95;--av-violet-fg:#DDD6FE;--av-emerald-bg:#064E3B;--av-emerald-fg:#A7F3D0;--av-slate-bg:#334155;--av-slate-fg:#E2E8F0;--av-rose-bg:#831843;--av-rose-fg:#FBCFE8}
+body{margin:0;background:var(--bg)}
+input,textarea{background:var(--surface);color:var(--fg)}
+a{color:var(--primary-strong);text-underline-offset:2px}a:hover{color:var(--primary)}
+:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+h1,h2,h3{margin:0;font-weight:600;letter-spacing:-.01em}p{margin:0}
+.b{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;line-height:16px;padding:3px 8px;border-radius:6px;white-space:nowrap}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 16px;border-radius:8px;font:inherit;font-size:15px;font-weight:500;cursor:pointer;border:1px solid var(--border-strong);background:var(--surface);color:var(--fg);text-decoration:none;box-sizing:border-box;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
+.btn:hover{color:var(--fg);background:var(--subtle)}.btn:disabled{cursor:not-allowed}
+.pri,.pri:hover{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}.pri:hover{background:var(--primary-strong)}
+.chip{font:inherit;font-size:13px;font-weight:500;min-height:32px;padding:0 12px;border-radius:8px;cursor:pointer;border:1px solid var(--border);background:var(--surface);color:var(--fg-muted);transition:background-color .15s ease}
+.row{display:flex;gap:12px;align-items:center;padding:10px 12px;border-radius:8px;text-decoration:none;color:var(--fg);transition:background-color .15s ease}.row:hover{color:var(--fg);background:var(--subtle)}
+.mono{font-family:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.cap{font-size:13px;color:var(--fg-muted)}
+input:focus,textarea:focus{outline:none;border-color:var(--primary)!important;box-shadow:0 0 0 3px var(--primary-border)}
+.sw{position:relative;display:inline-block;width:44px;height:24px;flex:0 0 44px}
+.sw input{position:absolute;inset:-10px 0;margin:0;opacity:0;cursor:pointer}
+.sw i{position:absolute;inset:0;border-radius:999px;background:var(--border-strong);pointer-events:none;transition:background-color .15s ease}
+.sw i:after{content:'';position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--surface);transition:transform .15s ease}
+.sw input:checked+i{background:var(--primary)}.sw input:checked+i:after{transform:translateX(20px)}
+.sw input:focus-visible+i{outline:2px solid var(--ring);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</helmet>
+<div class="dk" style="min-height:1060px;display:flex;flex-wrap:wrap;font-family:Inter,'Noto Sans TC','Noto Sans CJK TC',system-ui,sans-serif;font-size:16px;line-height:1.5;color:var(--fg);background:var(--subtle)">
+<div style="flex:1 1 100%;display:flex;flex-direction:column">
+<header style="display:flex;align-items:center;gap:12px;padding:18px 40px;background:var(--surface);color:var(--fg);border-bottom:1px solid var(--border);flex-wrap:wrap">
+<svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="var(--primary)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3.5l9 3.6v6.2c0 5.4-3.8 9.6-9 11.2-5.2-1.6-9-5.8-9-11.2V7.1z"/><path d="M17.4 10.6c-.7-1-2-1.6-3.4-1.6-1.9 0-3.3 1-3.3 2.5 0 3.4 6.7 2 6.7 5.3 0 1.5-1.5 2.6-3.4 2.6-1.5 0-2.8-.6-3.5-1.6"/></svg><span style="font-size:20px;font-weight:700;letter-spacing:.04em">Sovra</span>
+<span style="flex:1"></span>
+<span class="b" style="background:var(--success-bg);color:var(--success-fg)"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg> 端對端加密・伺服器不存內容</span>
+<a href="#trust" style="color:var(--primary);font-size:13px">信任假設與中繼資料清單</a>
+</header>
+<main style="flex:1;width:100%;max-width:1200px;margin:0 auto;padding:48px 40px;box-sizing:border-box;display:flex;flex-direction:column;gap:28px">
+<div>
+<h1 style="font-size:32px;font-weight:700;line-height:1.3">在討論串裡討論，讓你的 agent 把結論做出來。</h1>
+<p style="margin-top:8px;color:var(--fg-muted);font-size:16px">一個帳號、多個角色，每個角色各自持有金鑰；需要明文的工作只在你或成員自己的機器上解密。</p>
+</div>
+<div style="display:flex;flex-wrap:wrap;gap:24px;align-items:flex-start">
+
+<section aria-labelledby="s1" style="flex:1 1 380px;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:28px;display:flex;flex-direction:column;gap:16px">
+<span class="b" style="align-self:flex-start;background:var(--success-bg);color:var(--success-fg)">步驟 1・帳號</span>
+<h2 id="s1" style="font-size:22px">用通行金鑰（passkey）登入</h2>
+<p style="color:var(--fg-muted)">不需要密碼。通行金鑰存在這台裝置或你的密碼管理器裡，伺服器只拿到公鑰。</p>
+<button class="btn pri" style="min-height:48px;font-size:16px"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="14" r="4"/><path d="M11 11l9-9M17 5l2 2M15 7l2 2"/></svg> 使用通行金鑰登入</button>
+<button class="btn" style="min-height:48px;font-size:16px">建立新帳號</button>
+<div style="border-top:1px solid var(--border);padding-top:16px;display:flex;flex-direction:column;gap:8px">
+<p style="font-weight:500">在新裝置上？</p>
+<p class="cap" style="font-size:13px">新裝置必須由你已登入的裝置簽署核准，或輸入復原碼還原。</p>
+<a href="S02-Device-PC-Dark.dc.html" class="btn" style="align-self:flex-start"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="6" height="6"/><rect x="14" y="4" width="6" height="6"/><rect x="4" y="14" width="6" height="6"/><path d="M14 14h2v2h-2zM18 18h2v2h-2zM14 18h2M18 14h2"/></svg> 由既有裝置核准</a>
+</div>
+<div id="trust" style="background:var(--muted);border-radius:12px;padding:14px 16px;font-size:13px;color:var(--fg-muted)">
+<p style="font-weight:700;margin-bottom:4px">伺服器看得到的只有</p>
+<p>帳號登入、裝置與角色公鑰、付款狀態、不透明群組 ID 與收件裝置。離線密文保留到送達所有裝置為止，送達即刪；裝置離線 90 天會被停用。</p>
+<p style="margin-top:6px">網頁版程式由伺服器提供：這是信任假設，我們之後會提供簽章、可重現的版本。</p>
+</div>
+</section>
+
+<section aria-labelledby="s2" style="flex:1.4 1 480px;background:var(--surface);border:1.5px solid var(--primary);border-radius:12px;padding:28px;display:flex;flex-direction:column;gap:18px">
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+<span class="b" style="background:var(--primary);color:var(--on-primary)">步驟 2・建立第一個角色</span>
+<span class="cap">接著：步驟 3・加密備份</span>
+</div>
+<h2 id="s2" style="font-size:22px">你想先用哪個身分聊天？</h2>
+<p style="color:var(--fg-muted)">角色有自己的名稱、好友、群組、通知與金鑰。之後可以再加，例如把工作和私人分開。</p>
+<div role="group" aria-label="角色類型" style="display:grid;grid-template-columns:repeat(2, minmax(0, 1fr));gap:12px">
+<button aria-pressed="true" style="text-align:left;font:inherit;padding:14px 16px;border-radius:12px;border:1.5px solid var(--primary);background:var(--primary-soft);cursor:pointer"><b style="display:block;font-size:16px">工作</b><span class="cap">預設不能用手機號碼搜尋到</span></button>
+<button aria-pressed="false" style="text-align:left;font:inherit;padding:14px 16px;border-radius:12px;border:1px solid var(--border-strong);background:var(--surface);cursor:pointer"><b style="display:block;font-size:16px">私人</b><span class="cap">朋友與家人</span></button>
+</div>
+<div style="display:flex;gap:20px;align-items:flex-start;flex-wrap:wrap">
+<div style="display:flex;flex-direction:column;align-items:center;gap:8px">
+<div style="width:84px;height:84px;border-radius:24px;background:var(--primary);color:var(--on-primary);font-size:32px;font-weight:700;display:flex;align-items:center;justify-content:center">林</div>
+<button class="btn" style="min-height:36px;font-size:13px">更換大頭貼</button>
+</div>
+<div style="flex:1 1 260px;display:flex;flex-direction:column;gap:12px">
+<label style="display:flex;flex-direction:column;gap:4px;font-weight:500">顯示名稱<input value="林語" style="font:inherit;font-weight:400;padding:10px 12px;border:1px solid var(--border-strong);border-radius:8px"></label>
+<label style="display:flex;flex-direction:column;gap:4px;font-weight:500">角色 ID<input value="@linyu.work" class="mono" style="font-size:14px;padding:10px 12px;border:1px solid var(--border-strong);border-radius:8px"></label>
+</div>
+</div>
+<div style="display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border)">
+<div style="flex:1"><p style="font-weight:500">允許用手機號碼搜尋到此角色</p><p class="cap">工作角色預設關閉</p></div>
+<span class="sw"><input type="checkbox" aria-label="允許用手機號碼搜尋"><i></i></span>
+</div>
+<ul style="margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--fg-muted)">
+<li style="display:flex;gap:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="14" r="4"/><path d="M11 11l9-9M17 5l2 2M15 7l2 2"/></svg> 角色金鑰在這台裝置上產生，私鑰不會上傳。</li>
+<li style="display:flex;gap:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg> 其他人看不出你的不同角色屬於同一個帳號。</li>
+<li style="display:flex;gap:8px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/></svg> 已請瀏覽器保留本機資料，避免聊天紀錄被自動清除。</li>
+</ul>
+<a href="S02-Device-PC-Dark.dc.html" class="btn pri" style="min-height:48px;font-size:16px">建立角色，下一步設定加密備份</a>
+</section>
+</div>
+</main>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1060}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
