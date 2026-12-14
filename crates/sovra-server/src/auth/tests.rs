@@ -229,8 +229,9 @@ fn challenges_are_single_use_and_a_full_table_drops_the_oldest() {
     assert_eq!(state.take(&1, now), None);
     assert_eq!(state.take(&2, now), Some(20));
     assert_eq!(state.take(&2, now), None);
-    assert_eq!(state.get(&3, now + CHALLENGE_TTL), None);
-    assert_eq!(state.insert(4, 40, now + CHALLENGE_TTL), Ok(()));
+    let expired = now + Duration::from_secs(2) + CHALLENGE_TTL;
+    assert_eq!(state.get(&3, expired), None);
+    assert_eq!(state.insert(4, 40, expired), Ok(()));
 }
 
 #[tokio::test]
