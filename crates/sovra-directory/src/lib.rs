@@ -6,11 +6,12 @@ use std::{collections::BTreeMap, fmt};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sovra_protocol::DeviceId;
 
-use device_log::DeviceLog;
+use device_log::{DeviceLog, EvidenceVersion};
 use packages::Packages;
 
 pub use device_log::{
-    Approval, Device, DeviceEvent, Enrollment, LogSeq, Revocation, VerifiedDeviceLog,
+    Approval, Device, DeviceEvent, Enrollment, FallbackRotation, LogPosition, LogSeq, Revocation,
+    VerifiedDeviceLog,
 };
 pub use packages::{KeyPackage, PackageKind};
 
@@ -120,6 +121,14 @@ impl Directory {
         self.owned(account, persona)?.log.next_seq()
     }
 
+    pub fn next_log_position(
+        &self,
+        account: AccountId,
+        persona: PersonaId,
+    ) -> Result<LogPosition, DirectoryError> {
+        self.owned(account, persona)?.log.next_position()
+    }
+
     pub fn enroll_device(
         &mut self,
         account: AccountId,
@@ -133,13 +142,16 @@ impl Directory {
             .ok_or(DirectoryError)?;
 
         // Verify the signed evidence before checking global device ID reuse.
-        persona_record
-            .log
-            .verify_enrollment(persona, persona_record.root, record)?;
+        persona_record.log.verify_enrollment(
+            persona,
+            persona_record.root,
+            record,
+            EvidenceVersion::Chained,
+        )?;
         if self.device_personas.contains_key(&record.device.id) {
             return Err(DirectoryError);
         }
-        persona_record.log.commit_enrollment(record);
+        persona_record.log.commit_enrollment(persona, record);
         self.device_personas.insert(record.device.id, persona);
         Ok(())
     }
@@ -157,7 +169,7 @@ impl Directory {
             .ok_or(DirectoryError)?;
         persona_record
             .log
-            .apply(persona, persona_record.root, DeviceEvent::Revoked(record))?;
+            .apply(persona, persona_record.root, DeviceEvent::RevokedV2(record))?;
         self.packages.remove(&record.device);
         Ok(())
     }
@@ -198,6 +210,31 @@ impl Directory {
         self.owned(requester.account, requester.persona)?;
         self.device(persona, device).ok_or(DirectoryError)?;
         Ok(self.packages.get_mut(&device).and_then(Packages::take))
+    }
+
+    pub fn rotate_fallback(
+        &mut self,
+        account: AccountId,
+        persona: PersonaId,
+        rotation: FallbackRotation,
+        package: KeyPackage,
+    ) -> Result<(), DirectoryError> {
+        let entry = self
+            .personas
+            .get_mut(&persona)
+            .filter(|entry| entry.owner == account)
+            .ok_or(DirectoryError)?;
+        let signer = entry.log.active(rotation.device).ok_or(DirectoryError)?;
+        package.verify_signature(persona, signer)?;
+        let stock = self.packages.get_mut(&signer.id).ok_or(DirectoryError)?;
+        if !rotation.matches(&package) || !stock.can_rotate(rotation.old_id, package.id) {
+            return Err(DirectoryError);
+        }
+        entry
+            .log
+            .apply(persona, entry.root, DeviceEvent::FallbackRotated(rotation))?;
+        stock.rotate(rotation.old_id, package);
+        Ok(())
     }
 
     fn owned(&self, account: AccountId, persona: PersonaId) -> Result<&Persona, DirectoryError> {

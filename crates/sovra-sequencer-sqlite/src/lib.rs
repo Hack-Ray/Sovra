@@ -87,15 +87,7 @@ impl Sequencer for SqliteSequencer {
         membership.with_change(&add, change.remove, self.limits)?;
         // IMMEDIATE serializes roster updates across connections. The SQL CAS
         // is a second check on the epoch read inside that transaction.
-        let affected = storage(tx.execute(
-            "UPDATE groups SET epoch = epoch + 1 WHERE id = ?1 AND epoch = ?2",
-            params![group, current.0 as i64],
-        ))?;
-        if affected != 1 {
-            return Err(CommitError::Conflict {
-                current: read_epoch(&tx, &group)?,
-            });
-        }
+        compare_and_advance_epoch(&tx, &group, current)?;
         for device in change.remove {
             let affected = storage(tx.execute(
                 "DELETE FROM group_leaves WHERE group_id = ?1 AND device_id = ?2",
@@ -166,6 +158,23 @@ fn read_epoch(connection: &Connection, group: &[u8; 16]) -> Result<Epoch, Commit
         .map_err(|_| CommitError::Storage)
 }
 
+fn compare_and_advance_epoch(
+    connection: &Connection,
+    group: &[u8; 16],
+    expected: Epoch,
+) -> Result<(), CommitError> {
+    let affected = storage(connection.execute(
+        "UPDATE groups SET epoch = epoch + 1 WHERE id = ?1 AND epoch = ?2",
+        params![group, expected.0 as i64],
+    ))?;
+    if affected != 1 {
+        return Err(CommitError::Conflict {
+            current: read_epoch(connection, group)?,
+        });
+    }
+    Ok(())
+}
+
 fn read_roster(connection: &Connection, group: &[u8; 16]) -> Result<Membership, CommitError> {
     let mut statement = storage(
         connection.prepare("SELECT device_id, executor FROM group_leaves WHERE group_id = ?1"),
@@ -202,4 +211,46 @@ fn insert_leaf(connection: &Connection, group: &[u8; 16], leaf: &Leaf) -> Result
 
 fn storage<T>(result: rusqlite::Result<T>) -> Result<T, CommitError> {
     result.map_err(|_| CommitError::Storage)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Barrier, thread};
+
+    use super::*;
+
+    #[test]
+    fn sql_cas_advances_once_with_two_connections_at_the_same_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let first = Connection::open(&path).unwrap();
+        first.pragma_update(None, "journal_mode", "WAL").unwrap();
+        first.execute_batch(SCHEMA).unwrap();
+        let group = GroupId(1).0.to_be_bytes();
+        first
+            .execute("INSERT INTO groups (id, epoch) VALUES (?1, 0)", [&group])
+            .unwrap();
+        let second = Connection::open(&path).unwrap();
+        let ready = Barrier::new(2);
+        let results = thread::scope(|scope| {
+            let [first, second] = [first, second].map(|connection| {
+                let ready = &ready;
+                scope.spawn(move || {
+                    let observed = read_epoch(&connection, &group);
+                    ready.wait();
+                    assert_eq!(observed, Ok(Epoch(0)));
+                    compare_and_advance_epoch(&connection, &group, observed.unwrap())
+                })
+            });
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "{results:?}"
+        );
+        assert!(results.contains(&Err(CommitError::Conflict { current: Epoch(1) })));
+        let readback = Connection::open(&path).unwrap();
+        assert_eq!(read_epoch(&readback, &group), Ok(Epoch(1)));
+    }
 }
