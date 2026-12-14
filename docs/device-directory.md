@@ -1,6 +1,6 @@
 # 裝置目錄核心
 
-伺服器在中繼資料庫 v4 初始化 SQLite 裝置目錄。WebAuthn、HTTP、sequencer registry 接線與身分重設由後續工作接入。
+伺服器在中繼資料庫 v4 初始化 SQLite 裝置目錄，v5 加入 passkey 憑證。裝置目錄的 HTTP 端點、sequencer registry 接線與身分重設待接入。
 
 ## 核准證據與客戶端驗證
 
@@ -24,4 +24,20 @@
 
 帳號歸屬保存在中繼資料庫內的角色資料表，公開裝置證據只包含裝置事件。每次變更在同一筆 SQLite 寫入交易內重播相關角色的簽章紀錄並更新狀態。裝置 ID 索引包含已撤銷的裝置。取用一般 KeyPackage 後清除庫存內容，保留其 ID 以拒絕重播。保留套件的輪替紀錄、舊套件退役與新套件寫入同一交易。關聯的佇列資料庫保留原有 schema。
 
-用 `cargo test -p sovra-bdd --test bdd --locked` 執行 `device_directory.feature`。私鑰只在測試中建立。
+## Passkey 註冊與登入
+
+設定 `SOVRA_WEBAUTHN_RP_ID` 與 `SOVRA_WEBAUTHN_ORIGIN` 才會開啟端點。來源須與客戶端實際使用的網址一致，例如 RP ID 為 `chat.example.com`，來源為 `https://chat.example.com`。重啟時保留這兩項設定。HTTP 來源只供 `localhost` 開發。Axum 監聽明文 TCP，非本機環境須由同來源的 HTTPS 入口終止 TLS。
+
+| 端點 | 請求 | 結果 |
+| --- | --- | --- |
+| `POST /auth/register/start` | 無 | `flow` 與瀏覽器使用的 `options` |
+| `POST /auth/register/finish` | `flow` 與 `credential` | 新帳號的公開登入代號 `login` |
+| `POST /auth/login/start` | `login` | `flow` 與瀏覽器使用的 `options` |
+| `POST /auth/login/finish` | `flow` 與 `credential` | 工作階段 `token` 與剩餘秒數 `expires_in` |
+| `GET /auth/session` | `Authorization: Bearer <token>` | 有效時為 HTTP 204 |
+
+公開登入代號由伺服器隨機產生。它也是 WebAuthn 的公開 user handle，與資料庫的內部帳號 ID 獨立。客戶端需保留此代號供登入。註冊只可建立新帳號，憑證只會綁定成功驗證的註冊工作階段。登入後的憑證計數器與備份狀態以條件式寫入保存。
+
+挑戰由伺服器保留兩分鐘且只能使用一次。工作階段保留十五分鐘，伺服器只持有憑證雜湊。兩者在服務重啟時失效。註冊與登入各有獨立的進行中挑戰上限。對外公開服務前仍需在 HTTPS 入口設置請求限流。
+
+用 `cargo test -p sovra-bdd --test bdd --locked` 執行裝置目錄與 passkey 情境。測試使用軟體驗證器。實際使用時，passkey 私鑰留在使用者的驗證器。

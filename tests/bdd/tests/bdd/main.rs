@@ -1,4 +1,5 @@
 mod device_directory;
+mod passkey_auth;
 mod queue_sqlite;
 mod sequencer;
 
@@ -13,6 +14,7 @@ async fn main() {
         "sequencer.feature",
         "offline_queue.feature",
         "device_directory.feature",
+        "passkey_auth.feature",
         "queue_sqlite.feature",
     ] {
         assert!(features.join(file).is_file(), "missing BDD feature: {file}");
@@ -71,4 +73,12 @@ async fn main() {
         result.passed_steps() > 0,
         "SQLite queue BDD executed no steps"
     );
+
+    let result = passkey_auth::PasskeyWorld::cucumber()
+        .fail_on_skipped()
+        .with_cli(cli::Opts::<_, _, _, cli::Empty>::default())
+        .run(features.join("passkey_auth.feature"))
+        .await;
+    assert!(!result.execution_has_failed(), "Passkey BDD failed");
+    assert!(result.passed_steps() > 0, "Passkey BDD executed no steps");
 }
