@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod cold_storage;
 mod database;
 
 use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
@@ -65,7 +67,7 @@ async fn run() -> Result<(), &'static str> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            tokio::task::block_in_place(|| databases.expire_queue_dedup());
+            tokio::task::block_in_place(|| databases.maintain_queue());
         }
     };
     tokio::select! {

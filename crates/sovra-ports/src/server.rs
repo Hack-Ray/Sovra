@@ -1,6 +1,6 @@
 //! Server-side ports.
 
-use sovra_protocol::{DeviceId, Envelope, Seq, TaskId};
+use sovra_protocol::{DeviceId, Envelope, GroupId, Seq, TaskId};
 
 /// Something went wrong in an adapter. Adapters must not put ciphertext or
 /// plaintext in the message (AGENTS.md invariant 2).
@@ -42,17 +42,25 @@ pub trait Transport: Send + Sync {
     fn accept(&self) -> impl std::future::Future<Output = Result<Self::Conn, PortError>> + Send;
 }
 
+/// Identifies the shared ciphertext at an immutable position in a group log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ColdKey {
+    pub group: GroupId,
+    pub seq: Seq,
+}
+
 /// Where application ciphertext goes when a recipient's quota is full.
-/// Adapters: R2, local directory (dev/tests).
+/// Adapters must report errors without payloads.
 pub trait ColdStorage: Send + Sync {
-    fn put(&self, device: DeviceId, seq: Seq, ciphertext: &[u8]) -> Result<(), PortError>;
-    fn take(
-        &self,
-        device: DeviceId,
-        from: Seq,
-        limit: usize,
-    ) -> Result<Vec<(Seq, Vec<u8>)>, PortError>;
-    fn purge_device(&self, device: DeviceId) -> Result<(), PortError>;
+    /// Confirm a durable write, including a replay with identical bytes.
+    /// Return an error if the key already holds different bytes.
+    fn put_once(&self, key: ColdKey, ciphertext: &[u8]) -> Result<(), PortError>;
+
+    /// Non-destructive read of the intact ciphertext.
+    fn get(&self, key: ColdKey) -> Result<Vec<u8>, PortError>;
+
+    /// Succeed if the object has already been removed.
+    fn delete(&self, key: ColdKey) -> Result<(), PortError>;
 }
 
 /// Content-free wake-up delivery. Adapters: Web Push (VAPID); native push later.
