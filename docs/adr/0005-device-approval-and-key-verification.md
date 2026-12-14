@@ -44,5 +44,5 @@
 ## 補充（#32，leaf 登錄）
 
 - **同一交易**：伺服器的裝置目錄在保存核准紀錄的交易中登錄 sequencer leaf，任一步失敗就整筆回復。目錄 adapter 只提供 hook，由 `sovra-server` 組裝兩個 adapter。
-- **撤銷**：撤銷時移除 leaf 登錄，之後無法被加入群組。已在名單內的 leaf 要靠 MLS Remove commit 移除；sequencer 目前不會拒絕它送出的 commit。
+- **撤銷**：撤銷時移除 leaf 登錄，之後無法被加入群組。已在名單內的 leaf 要靠 MLS Remove commit 移除；在移除之前，sequencer 以 `UnregisteredSender` 拒絕它送出的 commit（#49）。
 - **種類**：經目錄核准的裝置一律登錄為成員。執行器的註冊流程尚未設計。

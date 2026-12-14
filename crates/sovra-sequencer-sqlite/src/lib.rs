@@ -95,6 +95,11 @@ impl Sequencer for SqliteSequencer {
         )?;
         let current = read_epoch(&tx, &group)?;
         let membership = read_roster(&tx, &group)?;
+        // Read in the same transaction as the epoch update, so a revocation
+        // that has committed is always seen.
+        if membership.contains(sender) && !is_registered(&tx, sender)? {
+            return Err(CommitError::UnregisteredSender);
+        }
         let next = membership.next_epoch(current, seen, sender)?;
         let add = resolve_registered(&tx, change.add)?;
         membership.with_change(&add, change.remove, self.limits)?;
@@ -129,6 +134,14 @@ impl Sequencer for SqliteSequencer {
         storage(tx.commit())?;
         Ok(recipients)
     }
+}
+
+fn is_registered(connection: &Connection, device: DeviceId) -> Result<bool, CommitError> {
+    storage(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sequencer_registered_leaves WHERE device_id = ?1)",
+        [device.0.to_be_bytes()],
+        |row| row.get(0),
+    ))
 }
 
 fn resolve_registered(
