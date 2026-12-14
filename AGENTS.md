@@ -54,6 +54,19 @@ cargo clippy --workspace -- -D warnings
 
 `features/ci.feature` 與 `features/server_startup.feature` 保留為驗收規格。這兩個檔案尚未接入 BDD runner。新增可執行的 feature 時，在 `tests/bdd/tests/bdd/main.rs` 登錄檔名，並補齊步驟定義。
 
+前端在 `web/` 使用 Node.js 24。安裝 Chromium 後，Playwright 會自行編譯前端並啟動預覽伺服器。
+
+```sh
+cd web
+npm ci
+npm run lint
+npm run check
+npm test
+npx playwright install chromium
+npm run test:e2e
+npm run build
+```
+
 ## 結構
 
 ```
@@ -66,6 +79,7 @@ crates/
   sovra-bridge     使用者端 bridge／執行器 CLI
 features/          BDD 情境（Gherkin，繁體中文）
 tests/bdd/         cucumber-rs 測試與測試替身
+web/               Svelte 前端、PWA 與 Vitest／Playwright 驗收
 ```
 
 目前只有介面與型別；實作依 ARCHITECTURE.md 第 13 節分期進行。
