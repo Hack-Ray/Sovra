@@ -6,7 +6,10 @@ use sovra_directory::{
     VerifiedDeviceLog,
 };
 use sovra_directory_sqlite::SqliteDirectory;
-use sovra_protocol::DeviceId;
+use sovra_protocol::{DeviceId, GroupId};
+use sovra_sequencer::{CommitError, Leaf, LeafKind, MembershipLimits, Sequencer as _};
+use sovra_sequencer_sqlite::{provision_registered_leaf, SqliteSequencer};
+use sovra_server::registry::open_directory;
 
 use crate::sequencer::ScenarioWorld;
 
@@ -832,4 +835,123 @@ fn client_checks_key_package(world: &mut ScenarioWorld) {
         trusted.verify_key_package(id(ROOT), &substituted),
         Err(DirectoryError)
     );
+}
+
+fn server_metadata() -> (tempfile::TempDir, SqliteDirectory, PersonaId) {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap();
+    connection
+        .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 4;")
+        .unwrap();
+    for schema in [
+        sovra_sequencer_sqlite::SCHEMA,
+        sovra_sequencer_sqlite::REGISTRY_SCHEMA,
+        sovra_directory_sqlite::SCHEMA,
+    ] {
+        connection.execute_batch(schema).unwrap();
+    }
+    let mut directory = open_directory(connection).unwrap();
+    let bootstrap = directory.prepare_persona(FIRST).unwrap();
+    let persona = bootstrap.persona();
+    let root = device(ROOT);
+    let proof = key(ROOT)
+        .sign(&root.possession_message(persona, 1))
+        .to_bytes();
+    directory
+        .register_first_device(FIRST, bootstrap, root, proof)
+        .unwrap();
+    (dir, directory, persona)
+}
+
+fn approve_other(
+    directory: &mut SqliteDirectory,
+    persona: PersonaId,
+) -> Result<(), DirectoryError> {
+    let position = directory.next_log_position(FIRST, persona).unwrap();
+    directory.enroll_device(
+        FIRST,
+        persona,
+        enrollment(persona, position, OTHER, ROOT, id(OTHER)),
+    )
+}
+
+fn server_sequencer(dir: &tempfile::TempDir) -> SqliteSequencer {
+    let connection = rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap();
+    SqliteSequencer::new(connection, MembershipLimits::default()).unwrap()
+}
+
+#[given("伺服器的裝置目錄有一台根裝置和一台已核准的裝置")]
+fn approved_in_server_directory(world: &mut ScenarioWorld) {
+    let (dir, mut directory, persona) = server_metadata();
+    approve_other(&mut directory, persona).unwrap();
+    world.directory.persistent = Some((dir, persona));
+}
+
+#[then("兩台裝置可以一起建立群組")]
+fn create_shared_group(world: &mut ScenarioWorld) {
+    let (dir, _) = world.directory.persistent.as_ref().unwrap();
+    assert_eq!(
+        server_sequencer(dir).create_group(GroupId(1), id(ROOT), &[id(ROOT), id(OTHER)]),
+        Ok(())
+    );
+}
+
+#[when("撤銷已核准的裝置")]
+fn revoke_approved(world: &mut ScenarioWorld) {
+    let (dir, persona) = world.directory.persistent.as_ref().unwrap();
+    let mut directory =
+        open_directory(rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap())
+            .unwrap();
+    let position = directory.next_log_position(FIRST, *persona).unwrap();
+    let mut record = Revocation {
+        device: id(OTHER),
+        revoker: id(ROOT),
+        signature: [0; 64],
+        log_seq: position.seq,
+    };
+    record.signature = key(ROOT)
+        .sign(&record.signing_message_v2(*persona, position.previous_hash))
+        .to_bytes();
+    directory.revoke_device(FIRST, *persona, record).unwrap();
+}
+
+#[then("新的群組無法再加入該裝置")]
+fn revoked_cannot_join(world: &mut ScenarioWorld) {
+    let (dir, _) = world.directory.persistent.as_ref().unwrap();
+    assert_eq!(
+        server_sequencer(dir).create_group(GroupId(2), id(ROOT), &[id(ROOT), id(OTHER)]),
+        Err(CommitError::UnregisteredLeaf)
+    );
+}
+
+#[given("新裝置的識別在 leaf 登錄表已被占用")]
+fn leaf_already_taken(world: &mut ScenarioWorld) {
+    let (dir, _, persona) = server_metadata();
+    let connection = rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap();
+    provision_registered_leaf(
+        &connection,
+        Leaf {
+            device: id(OTHER),
+            kind: LeafKind::Executor,
+        },
+    )
+    .unwrap();
+    world.directory.persistent = Some((dir, persona));
+}
+
+#[when("根裝置核准該新裝置")]
+fn approve_taken_id(world: &mut ScenarioWorld) {
+    let (dir, persona) = world.directory.persistent.as_ref().unwrap();
+    let mut directory =
+        open_directory(rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap())
+            .unwrap();
+    let result = approve_other(&mut directory, *persona);
+    world.directory.last = Some(result);
+}
+
+#[then("目錄拒絕且裝置紀錄維持原狀")]
+fn enrollment_rolled_back(world: &mut ScenarioWorld) {
+    assert_eq!(world.directory.last, Some(Err(DirectoryError)));
+    let (dir, persona) = world.directory.persistent.as_ref().unwrap();
+    assert_eq!(reopen_directory(dir).device_log(*persona).unwrap().len(), 1);
 }

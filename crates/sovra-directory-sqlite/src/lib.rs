@@ -5,17 +5,30 @@ mod evidence;
 use std::collections::BTreeSet;
 
 use rusqlite::{params, Connection, TransactionBehavior};
+pub use sovra_directory::DirectoryError;
 use sovra_directory::{
-    AccountId, Device, DeviceEvent, Directory, DirectoryError, Enrollment, FallbackRotation,
-    KeyPackage, LogPosition, PackageKind, PersonaBootstrap, PersonaId, Requester, Revocation,
-    StoredPackage,
+    AccountId, Device, DeviceEvent, Directory, Enrollment, FallbackRotation, KeyPackage,
+    LogPosition, PackageKind, PersonaBootstrap, PersonaId, Requester, Revocation, StoredPackage,
 };
 use sovra_protocol::DeviceId;
 
 pub const SCHEMA: &str = include_str!("../migrations/004_directory.sql");
 
+/// Other metadata that must change in the same transaction as a device record.
+/// An error rolls the whole operation back.
+#[derive(Clone, Copy)]
+pub struct DeviceHooks {
+    pub enrolled: fn(&Connection, DeviceId) -> Result<(), DirectoryError>,
+    pub revoked: fn(&Connection, DeviceId) -> Result<(), DirectoryError>,
+}
+
+fn no_hook(_: &Connection, _: DeviceId) -> Result<(), DirectoryError> {
+    Ok(())
+}
+
 pub struct SqliteDirectory {
     connection: Connection,
+    hooks: DeviceHooks,
 }
 
 impl SqliteDirectory {
@@ -28,7 +41,18 @@ impl SqliteDirectory {
             return Err(DirectoryError);
         }
         sql(connection.pragma_update(None, "foreign_keys", true))?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            hooks: DeviceHooks {
+                enrolled: no_hook,
+                revoked: no_hook,
+            },
+        })
+    }
+
+    pub fn with_hooks(mut self, hooks: DeviceHooks) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     pub fn prepare_persona(&self, account: AccountId) -> Result<PersonaBootstrap, DirectoryError> {
@@ -45,13 +69,15 @@ impl SqliteDirectory {
         let persona = bootstrap.persona();
         let mut directory = Directory::default();
         directory.register_first_device(account, bootstrap, device, signature)?;
+        let hooks = self.hooks;
         self.write(|db| {
             sql(db.execute(
                 "INSERT INTO directory_personas (persona_id, account_id) VALUES (?1, ?2)",
                 params![persona.0.to_be_bytes(), account.0.to_be_bytes()],
             ))?;
             add_device(db, persona, device.id)?;
-            append_evidence(db, &directory, persona)
+            append_evidence(db, &directory, persona)?;
+            (hooks.enrolled)(db, device.id)
         })
     }
 
@@ -79,12 +105,14 @@ impl SqliteDirectory {
         persona: PersonaId,
         enrollment: Enrollment,
     ) -> Result<(), DirectoryError> {
+        let hooks = self.hooks;
         self.write(|db| {
             let mut directory = Directory::default();
             load_persona(db, &mut directory, persona)?;
             directory.enroll_device(account, persona, enrollment)?;
             add_device(db, persona, enrollment.device.id)?;
-            append_evidence(db, &directory, persona)
+            append_evidence(db, &directory, persona)?;
+            (hooks.enrolled)(db, enrollment.device.id)
         })
     }
 
@@ -94,6 +122,7 @@ impl SqliteDirectory {
         persona: PersonaId,
         revocation: Revocation,
     ) -> Result<(), DirectoryError> {
+        let hooks = self.hooks;
         self.write(|db| {
             let mut directory = Directory::default();
             load_persona(db, &mut directory, persona)?;
@@ -104,7 +133,7 @@ impl SqliteDirectory {
                  WHERE device_id = ?1 AND payload IS NOT NULL",
                 [revocation.device.0.to_be_bytes()],
             ))?;
-            Ok(())
+            (hooks.revoked)(db, revocation.device)
         })
     }
 

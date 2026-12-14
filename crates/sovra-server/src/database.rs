@@ -8,6 +8,7 @@ use sovra_directory_sqlite::SqliteDirectory;
 use sovra_queue_sqlite::SqliteQueue;
 use sovra_sequencer::MembershipLimits;
 use sovra_sequencer_sqlite::SqliteSequencer;
+use sovra_server::registry;
 
 use crate::r2::R2Config;
 
@@ -118,7 +119,7 @@ impl Databases {
         };
 
         Ok(Self {
-            _directory: SqliteDirectory::new(Connection::open(&metadata_path)?)
+            _directory: registry::open_directory(Connection::open(&metadata_path)?)
                 .map_err(|_| io::Error::other("initialize device directory"))?,
             metadata_path,
             _sequencer: SqliteSequencer::new(metadata, MembershipLimits::default())
