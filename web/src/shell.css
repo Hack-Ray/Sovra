@@ -125,10 +125,20 @@ h1:focus-visible {
   outline-offset: -3px;
 }
 
+.session-status {
+  margin: 1rem;
+  color: var(--fg-muted);
+}
+
 @media (min-width: 1024px) {
   .shell {
     grid-template-columns: 15rem minmax(0, 1fr);
     grid-template-rows: 1fr;
+  }
+
+  .shell.login-route {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
   }
 
   .sidebar {
@@ -156,6 +166,29 @@ h1:focus-visible {
     margin-top: auto;
     padding-top: 1rem;
     border-top: 1px solid var(--border);
+  }
+
+  .login-route .sidebar {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 0.75rem 2rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .login-route .navigation {
+    grid-column: 2;
+    grid-row: 1;
+    display: flex;
+    justify-content: center;
+  }
+
+  .login-route .appearance {
+    grid-column: 3;
+    margin: 0;
+    padding: 0;
+    border: 0;
   }
 
   h1 {
