@@ -13,6 +13,8 @@ test("桌機與手機都能透過導覽進入四個頁面", async ({ page }, inf
   const nav = page.getByRole("navigation");
   await expect(main.getByRole("heading", { level: 1 })).toHaveText("登入");
 
+  await nav.getByRole("link", { name: "對話列表", exact: true }).click();
+  await expect(main.getByRole("heading", { level: 1 })).toHaveText("對話列表");
   const navBox = await nav.boundingBox();
   const mainBox = await main.boundingBox();
   expect(navBox).not.toBeNull();

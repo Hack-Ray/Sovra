@@ -1,17 +1,42 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import { AuthError, httpAuthApi, type AuthApi } from "./auth";
+  import Login from "./Login.svelte";
+  import { readLoginHandle, saveLoginHandle } from "./login-store";
   import { routeFromHash, routes } from "./routes";
   import { applyTheme, parseTheme, saveTheme, type ThemePreference } from "./theme";
 
   interface Props {
     initialTheme: ThemePreference;
     systemTheme: MediaQueryList;
+    auth?: AuthApi;
   }
 
-  const { initialTheme, systemTheme }: Props = $props();
+  type Session = Awaited<ReturnType<AuthApi["login"]>>;
+  type Feedback = { role: "alert" | "status"; text: string };
+
+  const { initialTheme, systemTheme, auth = httpAuthApi }: Props = $props();
+  const errorMessages: Record<AuthError["code"], string> = {
+    cancelled: "Passkey 驗證已取消，你可以重試。",
+    timeout: "Passkey 驗證已逾時，請重試。",
+    unsupported: "此裝置或瀏覽器不支援 Passkey。",
+    unavailable: "伺服器暫時無法使用，請稍後重試。",
+    rejected: "無法驗證這把 Passkey，請選擇原先註冊的 Passkey 後重試。",
+    expired: "工作階段已過期，請重新登入。",
+    limited: "驗證次數過多，請稍後重試。",
+  };
   let theme = $state(untrack(() => initialTheme));
   let route = $state(routeFromHash(window.location.hash));
   let heading: HTMLHeadingElement;
+  let handle = $state<string | null>(null);
+  let phase = $state<"loading" | "ready" | "busy" | "storage-unavailable">("loading");
+  let feedback = $state<Feedback | null>(null);
+  let session = $state.raw<Session | null>(null);
+  let sessionStatus = $state<"checking" | "verified" | "unavailable">("checking");
+  let sessionTimer: number | undefined;
+  let checkSequence = 0;
+  const isLogin = $derived(route.hash === "#/login");
+  const isChat = $derived(route.hash === "#/chats" || route.hash === "#/chat");
 
   function updateTitle() {
     document.title = `${route.label} · Sovra`;
@@ -22,6 +47,106 @@
     updateTitle();
     await tick();
     heading.focus();
+    if (isChat && session !== null) void checkSession(session);
+  }
+
+  function alert(text: string) {
+    feedback = { role: "alert", text };
+  }
+
+  function authFailure(error: unknown) {
+    alert(error instanceof AuthError ? errorMessages[error.code] : errorMessages.unavailable);
+  }
+
+  function expireSession(current: Session) {
+    if (current !== session) return;
+    window.clearTimeout(sessionTimer);
+    session = null;
+    alert(errorMessages.expired);
+    if (!isLogin) window.location.replace("#/login");
+  }
+
+  async function checkSession(current: Session) {
+    const sequence = ++checkSequence;
+    sessionStatus = "checking";
+    try {
+      await auth.checkSession(current.token);
+      if (session === current && sequence === checkSequence) sessionStatus = "verified";
+    } catch (error) {
+      if (error instanceof AuthError && error.code === "expired") {
+        expireSession(current);
+      } else if (session === current && sequence === checkSequence) {
+        sessionStatus = "unavailable";
+      }
+    }
+  }
+
+  async function loadHandle() {
+    try {
+      handle = await readLoginHandle();
+      phase = "ready";
+    } catch {
+      phase = "storage-unavailable";
+      alert("無法使用本機儲存空間。請允許儲存後重新整理。");
+    }
+  }
+
+  async function registerWithFreshHandle() {
+    handle = await readLoginHandle();
+    if (handle !== null) {
+      feedback = { role: "status", text: "此瀏覽器已有登入代號，請使用 Passkey 登入。" };
+      return;
+    }
+
+    handle = await auth.register();
+    try {
+      await saveLoginHandle(handle);
+      feedback = { role: "status", text: "Passkey 已註冊，現在可以登入。" };
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "ConstraintError") {
+        handle = await readLoginHandle();
+        alert("另一個分頁已保留登入代號，請使用先前註冊的 Passkey 登入。");
+      } else {
+        alert("Passkey 已註冊，但無法保留登入代號。請保留此頁並登入。");
+      }
+    }
+  }
+
+  async function register() {
+    if (phase !== "ready" || handle !== null) return;
+    phase = "busy";
+    feedback = null;
+    try {
+      if (navigator.locks) {
+        await navigator.locks.request("sovra-passkey-registration", { ifAvailable: true }, async (lock) => {
+          if (lock) await registerWithFreshHandle();
+          else alert("其他分頁正在設定 Passkey，請稍後重試。");
+        });
+      } else {
+        await registerWithFreshHandle();
+      }
+    } catch (error) {
+      authFailure(error);
+    } finally {
+      phase = "ready";
+    }
+  }
+
+  async function signIn() {
+    if (phase !== "ready" || handle === null || session !== null) return;
+    phase = "busy";
+    feedback = null;
+    try {
+      const current = await auth.login(handle);
+      session = current;
+      sessionTimer = window.setTimeout(() => expireSession(current), current.expiresIn * 1000);
+      if (route.hash === "#/chats") void checkSession(current);
+      else window.location.hash = "#/chats";
+    } catch (error) {
+      authFailure(error);
+    } finally {
+      phase = "ready";
+    }
   }
 
   function changeTheme(event: Event & { currentTarget: HTMLSelectElement }) {
@@ -32,6 +157,7 @@
 
   onMount(() => {
     updateTitle();
+    void loadHandle();
     function syncSystemTheme() {
       applyTheme(theme, systemTheme.matches);
     }
@@ -43,11 +169,12 @@
     return () => {
       systemTheme.removeEventListener("change", syncSystemTheme);
       window.removeEventListener("hashchange", navigate);
+      window.clearTimeout(sessionTimer);
     };
   });
 </script>
 
-<div class="shell">
+<div class="shell" class:login-route={isLogin}>
   <div class="sidebar">
     <header class="brand">
       <svg
@@ -85,5 +212,20 @@
 
   <main>
     <h1 tabindex="-1" bind:this={heading}>{route.label}</h1>
+    {#if isLogin}
+      <Login
+        ready={phase === "ready"}
+        busy={phase === "busy" || phase === "loading"}
+        hasHandle={handle !== null}
+        signedIn={session !== null}
+        {feedback}
+        {register}
+        {signIn}
+      />
+    {:else if isChat && session !== null}
+      <p class="session-status" role="status">
+        {sessionStatus === "verified" ? "已登入" : sessionStatus === "checking" ? "正在確認登入狀態" : "暫時無法確認登入狀態。"}
+      </p>
+    {/if}
   </main>
 </div>
