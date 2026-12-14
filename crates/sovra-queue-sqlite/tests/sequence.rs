@@ -24,6 +24,7 @@ fn migrate_queue(connection: &Connection) {
         .execute_batch(concat!(
             include_str!("../../sovra-server/migrations/queue/001_init.sql"),
             include_str!("../../sovra-server/migrations/queue/002_entries.sql"),
+            include_str!("../../sovra-server/migrations/queue/003_cold_handoff.sql"),
         ))
         .unwrap();
 }

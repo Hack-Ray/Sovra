@@ -8,6 +8,9 @@ use sovra_queue_sqlite::SqliteQueue;
 use sovra_sequencer::MembershipLimits;
 use sovra_sequencer_sqlite::SqliteSequencer;
 
+#[cfg(unix)]
+use crate::cold_storage::LocalColdStorage;
+
 const DEFAULT_APPLICATION_QUEUE_QUOTA: u32 = 1_000;
 
 pub struct Databases {
@@ -16,9 +19,19 @@ pub struct Databases {
 }
 
 impl Databases {
-    pub fn expire_queue_dedup(&mut self) {
+    pub fn maintain_queue(&mut self) {
         if self.queue.expire_dedup().is_err() {
             tracing::warn!("queue dedup maintenance failed");
+        }
+        for _ in 0..32 {
+            match self.queue.maintain_cold_storage() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    tracing::warn!("queue cold storage maintenance failed");
+                    break;
+                }
+            }
         }
     }
 
@@ -30,7 +43,7 @@ impl Databases {
         }
 
         let mut metadata = Connection::open(metadata_path)?;
-        let mut queue = Connection::open(queue_path)?;
+        let mut queue = Connection::open(&queue_path)?;
         initialize(
             &mut metadata,
             0x5356_4D44,
@@ -46,12 +59,26 @@ impl Databases {
             &[
                 include_str!("../migrations/queue/001_init.sql"),
                 include_str!("../migrations/queue/002_entries.sql"),
+                include_str!("../migrations/queue/003_cold_handoff.sql"),
             ],
         )?;
+        #[cfg(unix)]
+        let queue = {
+            let needs_storage: bool = queue.query_row(
+                "SELECT EXISTS(SELECT 1 FROM queue_cold WHERE state != 'pending')",
+                [],
+                |row| row.get(0),
+            )?;
+            let storage = LocalColdStorage::beside_queue(&queue_path, needs_storage)?;
+            SqliteQueue::with_cold_storage(queue, DEFAULT_APPLICATION_QUEUE_QUOTA, storage)?
+        };
+        #[cfg(not(unix))]
+        let queue = SqliteQueue::from_connection(queue, DEFAULT_APPLICATION_QUEUE_QUOTA)?;
+
         Ok(Self {
             _sequencer: SqliteSequencer::new(metadata, MembershipLimits::default())
                 .map_err(|_| io::Error::other("initialize sequencer"))?,
-            queue: SqliteQueue::from_connection(queue, DEFAULT_APPLICATION_QUEUE_QUOTA)?,
+            queue,
         })
     }
 }
@@ -156,7 +183,7 @@ mod tests {
         assert_eq!(pragma_i64(&meta, "application_id"), 0x5356_4D44);
         assert_eq!(pragma_i64(&queue, "application_id"), 0x5356_5155);
         assert_eq!(pragma_i64(&meta, "user_version"), 3);
-        assert_eq!(pragma_i64(&queue, "user_version"), 2);
+        assert_eq!(pragma_i64(&queue, "user_version"), 3);
         assert_eq!(journal_mode(&meta), "wal");
         assert_eq!(journal_mode(&queue), "wal");
     }
@@ -187,11 +214,95 @@ mod tests {
         drop(Databases::open(&meta, &queue).unwrap());
         drop(Databases::open(&meta, &queue).unwrap());
         assert_eq!(pragma_i64(&meta, "user_version"), 3);
-        assert_eq!(pragma_i64(&queue, "user_version"), 2);
+        assert_eq!(pragma_i64(&queue, "user_version"), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_only_ciphertext_survives_restart_and_is_removed_after_ack() {
+        use sovra_ports::server::{ColdKey, ColdStorage};
+        use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId};
+        use sovra_queue::{Queue, QueueError};
+
+        let dir = temp_dir();
+        let (metadata, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        let cold = dir.join("queue.db.cold");
+        let group = GroupId(1);
+        let sender = DeviceId(1);
+        let recipient = DeviceId(2);
+        let envelope = Envelope {
+            group,
+            sender,
+            id: MessageId(1),
+            epoch: Epoch(1),
+            kind: EnvelopeKind::Application,
+            ciphertext: vec![0xAB, 0xCD],
+        };
+
+        drop(Databases::open(&metadata, &queue).unwrap());
+        let mut writer =
+            SqliteQueue::from_connection(Connection::open(&queue).unwrap(), 0).unwrap();
+        writer.add_member(group, sender).unwrap();
+        writer.add_member(group, recipient).unwrap();
+        let outcome = writer.append(envelope.clone()).unwrap();
+        assert_eq!(outcome.cold_recipients, [recipient]);
+        drop(writer);
+
+        let mut server = Databases::open(&metadata, &queue).unwrap();
+        server.maintain_queue();
+        assert_eq!(fs::read_dir(&cold).unwrap().count(), 1);
+        let db = Connection::open(&queue).unwrap();
+        let is_offloaded: bool = db
+            .query_row(
+                "SELECT ciphertext IS NULL FROM queue_application",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(is_offloaded);
+        drop(server);
+
+        let unavailable = dir.join("temporarily-unavailable");
+        fs::rename(&cold, &unavailable).unwrap();
+        assert!(Databases::open(&metadata, &queue).is_err());
+        fs::rename(&unavailable, &cold).unwrap();
+
+        let mut server = Databases::open(&metadata, &queue).unwrap();
+        let storage = LocalColdStorage::beside_queue(&queue, true).unwrap();
+        let key = ColdKey {
+            group,
+            seq: outcome.seq,
+        };
+        storage.put_once(key, &envelope.ciphertext).unwrap();
+        assert!(storage.put_once(key, b"different").is_err());
+        assert_eq!(fs::read_dir(&cold).unwrap().count(), 1);
+        let object = fs::read_dir(&cold).unwrap().next().unwrap().unwrap().path();
+        let bytes = fs::read(&object).unwrap();
+        fs::write(&object, [0; 34]).unwrap();
+        assert_eq!(
+            server.queue.pending(group, recipient, 1),
+            Err(QueueError::Unavailable)
+        );
+        fs::write(object, bytes).unwrap();
+        assert_eq!(
+            server.queue.pending(group, recipient, 1).unwrap(),
+            [(outcome.seq, envelope)]
+        );
+        server.queue.ack(group, recipient, outcome.seq).unwrap();
+        assert!(server
+            .queue
+            .pending(group, recipient, 1)
+            .unwrap()
+            .is_empty());
+        server.maintain_queue();
+        assert_eq!(fs::read_dir(&cold).unwrap().count(), 0);
+        drop(server);
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn legacy_queue_payload_and_dedup_metadata_survive_version_two_upgrade() {
+    fn legacy_queue_payload_and_dedup_metadata_survive_upgrade_to_current_schema() {
         let dir = temp_dir();
         let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
         let legacy = Connection::open(&queue).unwrap();
@@ -215,7 +326,7 @@ mod tests {
         drop(Databases::open(&meta, &queue).unwrap());
 
         let current = Connection::open(&queue).unwrap();
-        assert_eq!(pragma_i64(&queue, "user_version"), 2);
+        assert_eq!(pragma_i64(&queue, "user_version"), 3);
         let pending: (i64, String, bool) = current.query_row(
             "SELECT kind, hex(epoch), completed_at IS NULL FROM queue_message_ids WHERE seq = 1",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -252,7 +363,7 @@ mod tests {
 
         drop(Databases::open(&meta, &queue).unwrap());
         assert_eq!(pragma_i64(&meta, "user_version"), 3);
-        assert_eq!(pragma_i64(&queue, "user_version"), 2);
+        assert_eq!(pragma_i64(&queue, "user_version"), 3);
         for (path, count) in [(&meta, 3), (&queue, 0)] {
             let objects: i64 = Connection::open(path)
                 .unwrap()

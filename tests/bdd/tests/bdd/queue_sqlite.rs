@@ -1,12 +1,17 @@
 use std::{
+    collections::HashMap,
     fmt,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use cucumber::{given, then, when};
 use rusqlite::Connection;
+use sovra_ports::server::{ColdKey, ColdStorage, PortError};
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
-use sovra_queue::{AppendError, AppendOutcome, Queue};
+use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError};
 use sovra_queue_sqlite::SqliteQueue;
 
 const A: DeviceId = DeviceId(1);
@@ -20,6 +25,7 @@ pub struct QueueWorld {
     inspect: Option<Connection>,
     result: Option<Result<AppendOutcome, AppendError>>,
     delivered: Vec<(Seq, Envelope)>,
+    cold: TestColdStorage,
 }
 
 impl fmt::Debug for QueueWorld {
@@ -73,10 +79,11 @@ fn seed_with_quota(world: &mut QueueWorld, quota: u32) {
         .execute_batch(concat!(
             include_str!("../../../../crates/sovra-server/migrations/queue/001_init.sql"),
             include_str!("../../../../crates/sovra-server/migrations/queue/002_entries.sql"),
+            include_str!("../../../../crates/sovra-server/migrations/queue/003_cold_handoff.sql"),
         ))
         .unwrap();
     world.inspect = Some(Connection::open(uri).unwrap());
-    let mut queue = SqliteQueue::from_connection(connection, quota).unwrap();
+    let mut queue = SqliteQueue::with_cold_storage(connection, quota, world.cold.clone()).unwrap();
     for device in [A, B, C] {
         queue.add_member(GROUP, device).unwrap();
     }
@@ -229,6 +236,114 @@ fn handshake_bypasses_quota(world: &mut QueueWorld) {
     world.append(3, EnvelopeKind::Handshake);
     assert_eq!(world.result, Some(Ok(outcome(3, &[]))));
     assert_eq!(world.pending_at_c(), [Seq(1), Seq(2), Seq(3)]);
+}
+
+#[derive(Clone, Default)]
+struct TestColdStorage(Arc<Mutex<TestColdState>>);
+
+#[derive(Default)]
+struct TestColdState {
+    objects: HashMap<ColdKey, Vec<u8>>,
+    lose_confirmation: bool,
+}
+
+impl ColdStorage for TestColdStorage {
+    fn put_once(&self, key: ColdKey, ciphertext: &[u8]) -> Result<(), PortError> {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .objects
+            .entry(key)
+            .or_insert_with(|| ciphertext.to_vec())
+            != ciphertext
+        {
+            return Err(PortError("cold object conflict".into()));
+        }
+        if std::mem::take(&mut state.lose_confirmation) {
+            return Err(PortError("unconfirmed write".into()));
+        }
+        Ok(())
+    }
+
+    fn get(&self, key: ColdKey) -> Result<Vec<u8>, PortError> {
+        self.0
+            .lock()
+            .unwrap()
+            .objects
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| PortError("cold object unavailable".into()))
+    }
+
+    fn delete(&self, key: ColdKey) -> Result<(), PortError> {
+        self.0.lock().unwrap().objects.remove(&key);
+        Ok(())
+    }
+}
+
+#[when("冷儲存寫入後未回覆成功")]
+fn lose_confirmation(world: &mut QueueWorld) {
+    world.cold.0.lock().unwrap().lose_confirmation = true;
+    assert_eq!(
+        world.queue().maintain_cold_storage(),
+        Err(QueueError::Unavailable)
+    );
+}
+
+#[then("SQLite 仍保留序號 2 的密文")]
+fn local_payload_retained(world: &mut QueueWorld) {
+    assert_eq!(local_payload(world), Some(2_u128.to_be_bytes().to_vec()));
+    assert_eq!(world.pending_at_c(), [Seq(1), Seq(2)]);
+}
+
+#[when("佇列重試冷儲存交接")]
+fn retry_cold_handoff(world: &mut QueueWorld) {
+    assert_eq!(world.queue().maintain_cold_storage(), Ok(true));
+}
+
+#[then("冷儲存只有一份序號 2 的密文")]
+fn cold_object_count(world: &mut QueueWorld) {
+    let key = ColdKey {
+        group: GROUP,
+        seq: Seq(2),
+    };
+    assert_eq!(world.cold.0.lock().unwrap().objects.len(), 1);
+    assert_eq!(world.cold.get(key).unwrap(), 2_u128.to_be_bytes());
+}
+
+#[then("SQLite 已釋放序號 2 的密文")]
+fn local_payload_released(world: &mut QueueWorld) {
+    assert_eq!(local_payload(world), None);
+}
+
+#[then("C 仍能依原序號補收兩則訊息的密文")]
+fn pending_cold_ciphertext(world: &mut QueueWorld) {
+    let pending: Vec<_> = world
+        .queue()
+        .pending(GROUP, C, 2)
+        .unwrap()
+        .into_iter()
+        .map(|(seq, envelope)| (seq, envelope.ciphertext))
+        .collect();
+    assert_eq!(
+        pending,
+        [
+            (Seq(1), 1_u128.to_be_bytes().to_vec()),
+            (Seq(2), 2_u128.to_be_bytes().to_vec())
+        ]
+    );
+}
+
+fn local_payload(world: &QueueWorld) -> Option<Vec<u8>> {
+    world
+        .inspect
+        .as_ref()
+        .unwrap()
+        .query_row(
+            "SELECT ciphertext FROM queue_application WHERE seq = 2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 
 fn outcome(seq: u64, cold: &[DeviceId]) -> AppendOutcome {

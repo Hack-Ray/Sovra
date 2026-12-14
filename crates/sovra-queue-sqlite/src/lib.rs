@@ -1,9 +1,15 @@
 //! SQLite adapter for the offline queue database.
 
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
-use sovra_ports::{Clock, SystemClock};
+use sovra_ports::{
+    server::{ColdKey, ColdStorage},
+    Clock,
+};
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError};
+use std::time::Instant;
+
+mod cold;
 
 const QUEUE_APPLICATION_ID: i32 = 0x5356_5155;
 const DEDUP_RETENTION_SECONDS: i64 = 24 * 60 * 60;
@@ -11,7 +17,9 @@ const DEDUP_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 pub struct SqliteQueue {
     connection: Connection,
     application_quota: u32,
-    clock: Box<dyn Clock>,
+    clock: DedupClock,
+    cold_storage: Option<Box<dyn ColdStorage>>,
+    last_cold_job: Option<ColdKey>,
 }
 
 impl SqliteQueue {
@@ -21,13 +29,40 @@ impl SqliteQueue {
         connection: Connection,
         application_quota: u32,
     ) -> Result<Self, QueueError> {
-        Self::with_clock(connection, application_quota, SystemClock)
+        Self::open(connection, application_quota, elapsed_seconds(), None)
     }
 
     pub fn with_clock(
         connection: Connection,
         application_quota: u32,
         clock: impl Clock + 'static,
+    ) -> Result<Self, QueueError> {
+        Self::open(
+            connection,
+            application_quota,
+            move || clock.now_unix(),
+            None,
+        )
+    }
+
+    pub fn with_cold_storage(
+        connection: Connection,
+        application_quota: u32,
+        cold_storage: impl ColdStorage + 'static,
+    ) -> Result<Self, QueueError> {
+        Self::open(
+            connection,
+            application_quota,
+            elapsed_seconds(),
+            Some(Box::new(cold_storage)),
+        )
+    }
+
+    fn open(
+        connection: Connection,
+        application_quota: u32,
+        sample_time: impl Fn() -> u64 + Send + 'static,
+        cold_storage: Option<Box<dyn ColdStorage>>,
     ) -> Result<Self, QueueError> {
         let role: i32 = connection
             .pragma_query_value(None, "application_id", |row| row.get(0))
@@ -38,23 +73,51 @@ impl SqliteQueue {
         let version: i32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(io_error)?;
-        if version != 2 {
+        if version != 3 {
             return Err(QueueError::InvalidDatabaseVersion);
         }
+        if cold_storage.is_none() && cold::has_storage_state(&connection)? {
+            return Err(QueueError::Unavailable);
+        }
+        let clock = DedupClock::new(&connection, sample_time)?;
         let mut queue = Self {
             connection,
             application_quota,
-            clock: Box::new(clock),
+            clock,
+            cold_storage,
+            last_cold_job: None,
         };
         queue.expire_dedup()?;
         Ok(queue)
     }
 
+    /// Run one durable cold upload or cleanup. The local adapter is called inside
+    /// the transaction to serialize the object lifecycle with ACK and cold reads.
+    pub fn maintain_cold_storage(&mut self) -> Result<bool, QueueError> {
+        let Some(storage) = self.cold_storage.as_deref() else {
+            return Ok(false);
+        };
+        let tx = write(&mut self.connection)?;
+        let Some(key) = cold::next_job(&tx, self.last_cold_job)? else {
+            return Ok(false);
+        };
+        self.last_cold_job = Some(key);
+        // Persist cleanup responsibility before the first external write.
+        cold::start_upload(&tx, key)?;
+        tx.commit().map_err(io_error)?;
+
+        // ACK may have retired the job, or another connection may have run it.
+        let tx = write(&mut self.connection)?;
+        cold::perform(&tx, storage, key)?;
+        tx.commit().map_err(io_error)?;
+        Ok(true)
+    }
+
     /// Expire completed dedup records. Call during idle maintenance as well
     /// as startup; pending records never expire.
     pub fn expire_dedup(&mut self) -> Result<(), QueueError> {
-        let now = now(&*self.clock)?;
         let tx = write(&mut self.connection)?;
+        let now = self.clock.advance(&tx)?;
         purge_expired(&tx, now)?;
         tx.commit().map_err(io_error)
     }
@@ -86,15 +149,15 @@ impl Queue for SqliteQueue {
     }
 
     fn remove_member(&mut self, group: GroupId, device: DeviceId) -> Result<(), QueueError> {
-        let now = now(&*self.clock)?;
         let tx = write(&mut self.connection)?;
+        let now = self.clock.advance(&tx)?;
         remove_group_member(&tx, &group.0.to_be_bytes(), &device.0.to_be_bytes(), now)?;
         tx.commit().map_err(io_error)
     }
 
     fn append(&mut self, envelope: Envelope) -> Result<AppendOutcome, AppendError> {
-        let now = now(&*self.clock)?;
         let tx = write(&mut self.connection)?;
+        let now = self.clock.advance(&tx)?;
         let group = envelope.group.0.to_be_bytes();
         let sender = envelope.sender.0.to_be_bytes();
         let id = envelope.id.0.to_be_bytes();
@@ -147,16 +210,17 @@ impl Queue for SqliteQueue {
                  SELECT recipient.group_id, recipient.device_id, ?3
                  FROM queue_members AS recipient
                  WHERE recipient.group_id = ?1 AND recipient.device_id != ?2
-                 AND (SELECT COUNT(*) FROM queue_application AS entry
-                      WHERE entry.group_id = recipient.group_id AND entry.seq > recipient.cursor
-                      AND entry.sender != recipient.device_id
-                      AND NOT EXISTS (SELECT 1 FROM queue_overflow AS deferred
-                                      WHERE deferred.group_id = entry.group_id
-                                      AND deferred.device_id = recipient.device_id
-                                      AND deferred.seq = entry.seq)) >= ?4",
+                   AND recipient.hot_count >= ?4",
                 params![group, sender, seq, self.application_quota],
             )
             .map_err(io_error)?;
+            tx.execute(
+                "UPDATE queue_members SET hot_count = hot_count + 1
+                 WHERE group_id = ?1 AND device_id != ?2 AND hot_count < ?3",
+                params![group, sender, self.application_quota],
+            )
+            .map_err(io_error)?;
+            cold::schedule(&tx, &group, seq)?;
         }
         let insert = match envelope.kind {
             EnvelopeKind::Application =>
@@ -195,36 +259,27 @@ impl Queue for SqliteQueue {
         limit: usize,
     ) -> Result<Vec<(Seq, Envelope)>, QueueError> {
         let tx = self.connection.unchecked_transaction().map_err(io_error)?;
-        let group_key = group.0.to_be_bytes();
-        let device = device.0.to_be_bytes();
-        let cursor = cursor(&tx, &group_key, &device)?.ok_or(QueueError::NotAMember)?;
-        let mut query = tx
-            .prepare_cached(
-                "SELECT seq, message_id, sender, epoch, ciphertext, 0 AS handshake
-                 FROM queue_application WHERE group_id = ?1 AND seq > ?2 AND sender != ?3
-                 UNION ALL
-                 SELECT seq, message_id, sender, epoch, ciphertext, 1 AS handshake
-                 FROM queue_handshake WHERE group_id = ?1 AND seq > ?2 AND sender != ?3
-                 ORDER BY seq LIMIT ?4",
-            )
+        let rows = pending_rows(&tx, group, device, limit)?;
+        if rows.iter().all(|entry| entry.ciphertext.is_some()) {
+            return rows
+                .into_iter()
+                .map(|entry| entry.resolve(group, None))
+                .collect();
+        }
+
+        // Re-read under the same lock used to retire and delete cold objects.
+        drop(tx);
+        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
             .map_err(io_error)?;
-        let rows = query
-            .query_map(
-                params![
-                    group_key,
-                    cursor,
-                    device,
-                    i64::try_from(limit).unwrap_or(i64::MAX)
-                ],
-                |row| decode(row, group),
-            )
-            .map_err(io_error)?;
-        rows.collect::<Result<_, _>>().map_err(io_error)
+        pending_rows(&tx, group, device, limit)?
+            .into_iter()
+            .map(|entry| entry.resolve(group, self.cold_storage.as_deref()))
+            .collect()
     }
 
     fn ack(&mut self, group: GroupId, device: DeviceId, upto: Seq) -> Result<(), QueueError> {
-        let now = now(&*self.clock)?;
         let tx = write(&mut self.connection)?;
+        let now = self.clock.advance(&tx)?;
         let group = group.0.to_be_bytes();
         let device = device.0.to_be_bytes();
         let current = cursor(&tx, &group, &device)?.ok_or(QueueError::NotAMember)?;
@@ -234,7 +289,20 @@ impl Queue for SqliteQueue {
         }
         if upto > current {
             tx.execute(
-                "UPDATE queue_members SET cursor = ?3 WHERE group_id = ?1 AND device_id = ?2",
+                "UPDATE queue_members AS member
+                 SET cursor = ?3, hot_count = hot_count - (
+                     SELECT count(*) FROM queue_application AS entry
+                     WHERE entry.group_id = member.group_id
+                       AND entry.seq > member.cursor AND entry.seq <= ?3
+                       AND entry.sender != member.device_id
+                       AND NOT EXISTS (
+                           SELECT 1 FROM queue_overflow AS deferred
+                           WHERE deferred.group_id = entry.group_id
+                             AND deferred.device_id = member.device_id
+                             AND deferred.seq = entry.seq
+                       )
+                 )
+                 WHERE group_id = ?1 AND device_id = ?2",
                 params![group, device, upto],
             )
             .map_err(io_error)?;
@@ -249,8 +317,8 @@ impl Queue for SqliteQueue {
     }
 
     fn deactivate(&mut self, device: DeviceId) -> Result<(), QueueError> {
-        let now = now(&*self.clock)?;
         let tx = write(&mut self.connection)?;
+        let now = self.clock.advance(&tx)?;
         let device = device.0.to_be_bytes();
         tx.execute(
             "INSERT INTO queue_deactivated (device_id) VALUES (?1) ON CONFLICT DO NOTHING",
@@ -311,12 +379,20 @@ fn cursor(
         .map_err(io_error)
 }
 
-fn decode(row: &Row<'_>, group: GroupId) -> rusqlite::Result<(Seq, Envelope)> {
-    Ok((
-        Seq(row.get(0)?),
-        Envelope {
+struct PendingEntry {
+    seq: Seq,
+    id: MessageId,
+    sender: DeviceId,
+    epoch: Epoch,
+    kind: EnvelopeKind,
+    ciphertext: Option<Vec<u8>>,
+}
+
+impl PendingEntry {
+    fn decode(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            seq: Seq(row.get(0)?),
             id: MessageId(u128::from_be_bytes(row.get(1)?)),
-            group,
             sender: DeviceId(u128::from_be_bytes(row.get(2)?)),
             epoch: Epoch(u64::from_be_bytes(row.get(3)?)),
             ciphertext: row.get(4)?,
@@ -325,11 +401,75 @@ fn decode(row: &Row<'_>, group: GroupId) -> rusqlite::Result<(Seq, Envelope)> {
             } else {
                 EnvelopeKind::Application
             },
-        },
-    ))
+        })
+    }
+
+    fn resolve(
+        self,
+        group: GroupId,
+        storage: Option<&dyn ColdStorage>,
+    ) -> Result<(Seq, Envelope), QueueError> {
+        let ciphertext = match self.ciphertext {
+            Some(ciphertext) => ciphertext,
+            None => storage
+                .ok_or(QueueError::Unavailable)?
+                .get(ColdKey {
+                    group,
+                    seq: self.seq,
+                })
+                .map_err(|_| QueueError::Unavailable)?,
+        };
+        Ok((
+            self.seq,
+            Envelope {
+                id: self.id,
+                group,
+                sender: self.sender,
+                epoch: self.epoch,
+                kind: self.kind,
+                ciphertext,
+            },
+        ))
+    }
+}
+
+fn pending_rows(
+    connection: &Connection,
+    group: GroupId,
+    device: DeviceId,
+    limit: usize,
+) -> Result<Vec<PendingEntry>, QueueError> {
+    let group = group.0.to_be_bytes();
+    let device = device.0.to_be_bytes();
+    let cursor = cursor(connection, &group, &device)?.ok_or(QueueError::NotAMember)?;
+    let mut query = connection
+        .prepare_cached(
+            "SELECT seq, message_id, sender, epoch, ciphertext, 0 AS handshake
+             FROM queue_application WHERE group_id = ?1 AND seq > ?2 AND sender != ?3
+             UNION ALL
+             SELECT seq, message_id, sender, epoch, ciphertext, 1 AS handshake
+             FROM queue_handshake WHERE group_id = ?1 AND seq > ?2 AND sender != ?3
+             ORDER BY seq LIMIT ?4",
+        )
+        .map_err(io_error)?;
+    let rows = query
+        .query_map(
+            params![
+                group,
+                cursor,
+                device,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            PendingEntry::decode,
+        )
+        .map_err(io_error)?;
+    rows.collect::<Result<_, _>>().map_err(io_error)
 }
 
 fn prune(connection: &Connection, group: &[u8; 16], now: i64) -> Result<(), QueueError> {
+    cold::retire_finished(connection, group)?;
+    cold::release_local_payloads(connection, group, None)?;
+
     for table in ["queue_application", "queue_handshake"] {
         connection
             .execute(
@@ -374,8 +514,51 @@ fn append_outcome(
     })
 }
 
-fn now(clock: &dyn Clock) -> Result<i64, QueueError> {
-    i64::try_from(clock.now_unix()).map_err(|_| QueueError::Unavailable)
+struct DedupClock {
+    sample: Box<dyn Fn() -> u64 + Send>,
+    started_at: u64,
+    durable_base: i64,
+}
+
+impl DedupClock {
+    fn new(
+        connection: &Connection,
+        sample: impl Fn() -> u64 + Send + 'static,
+    ) -> Result<Self, QueueError> {
+        let durable_base = connection
+            .query_row(
+                "SELECT logical_now FROM queue_dedup_clock WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(io_error)?;
+        Ok(Self {
+            started_at: sample(),
+            sample: Box::new(sample),
+            durable_base,
+        })
+    }
+
+    fn advance(&self, tx: &Transaction<'_>) -> Result<i64, QueueError> {
+        let elapsed = (self.sample)().saturating_sub(self.started_at);
+        let elapsed = i64::try_from(elapsed).map_err(|_| QueueError::Unavailable)?;
+        let candidate = self
+            .durable_base
+            .checked_add(elapsed)
+            .ok_or(QueueError::Unavailable)?;
+        tx.query_row(
+            "UPDATE queue_dedup_clock SET logical_now = max(logical_now, ?1)
+             WHERE singleton = 1 RETURNING logical_now",
+            [candidate],
+            |row| row.get(0),
+        )
+        .map_err(io_error)
+    }
+}
+
+fn elapsed_seconds() -> impl Fn() -> u64 {
+    let start = Instant::now();
+    move || start.elapsed().as_secs()
 }
 
 fn purge_expired(connection: &Connection, now: i64) -> Result<(), QueueError> {

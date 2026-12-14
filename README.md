@@ -36,4 +36,4 @@ SOVRA_QUEUE_DB=./queue.sqlite3 \
 cargo run -p sovra-server
 ```
 
-以 `curl -i http://127.0.0.1:8080/healthz` 檢查服務是否回傳 HTTP 200。佇列資料庫不納入備份。
+以 `curl -i http://127.0.0.1:8080/healthz` 檢查服務是否回傳 HTTP 200。Unix 開發伺服器會在佇列資料庫旁建立 `queue.sqlite3.cold` 存放超量密文。重啟需要保留兩者。佇列資料庫與冷儲存目錄都不納入備份。其他平台會保留超量密文在原佇列，等待冷儲存 adapter。

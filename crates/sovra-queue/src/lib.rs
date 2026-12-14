@@ -44,8 +44,7 @@ impl std::error::Error for QueueError {}
 #[derive(Debug, PartialEq, Eq)]
 pub struct AppendOutcome {
     pub seq: Seq,
-    /// Devices whose copies require cold storage. Their data stays durable
-    /// until delivered or removed from the group.
+    /// Devices whose pending copies are assigned to cold storage.
     pub cold_recipients: Vec<DeviceId>,
 }
 
@@ -53,7 +52,7 @@ pub struct AppendOutcome {
 pub enum AppendError {
     NotAMember,
     /// A resend did not append a second row. The outcome contains the
-    /// original sequence and still-outstanding cold storage recipients.
+    /// original sequence and remaining cold recipients.
     Duplicate {
         outcome: AppendOutcome,
     },
