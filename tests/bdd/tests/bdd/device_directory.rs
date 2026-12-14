@@ -5,6 +5,7 @@ use sovra_directory::{
     FallbackRotation, KeyPackage, LogPosition, PackageKind, PersonaId, Requester, Revocation,
     VerifiedDeviceLog,
 };
+use sovra_directory_sqlite::SqliteDirectory;
 use sovra_protocol::DeviceId;
 
 use crate::sequencer::ScenarioWorld;
@@ -22,6 +23,7 @@ pub(crate) struct Fixture {
     last: Option<Result<(), DirectoryError>>,
     retrieved: Vec<Option<KeyPackage>>,
     rotated: Option<KeyPackage>,
+    persistent: Option<(tempfile::TempDir, PersonaId)>,
 }
 
 impl Fixture {
@@ -116,6 +118,103 @@ fn package(persona: PersonaId, kind: PackageKind, signer: u8) -> KeyPackage {
         .sign(&package.signing_message(persona, id(ROOT)))
         .to_bytes();
     package
+}
+
+#[given("SQLite 目錄已有經簽章核准的裝置與單次套件")]
+fn durable_device(world: &mut ScenarioWorld) {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap();
+    connection
+        .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 4;")
+        .unwrap();
+    connection
+        .execute_batch(sovra_directory_sqlite::SCHEMA)
+        .unwrap();
+    let mut directory = SqliteDirectory::new(connection).unwrap();
+    let bootstrap = directory.prepare_persona(FIRST).unwrap();
+    let persona = bootstrap.persona();
+    let root = device(ROOT);
+    directory
+        .register_first_device(
+            FIRST,
+            bootstrap,
+            root,
+            key(ROOT)
+                .sign(&root.possession_message(persona, 1))
+                .to_bytes(),
+        )
+        .unwrap();
+    directory
+        .enroll_device(
+            FIRST,
+            persona,
+            enrollment(
+                persona,
+                directory.next_log_position(FIRST, persona).unwrap(),
+                OTHER,
+                ROOT,
+                id(OTHER),
+            ),
+        )
+        .unwrap();
+    directory
+        .upload_key_package(
+            FIRST,
+            persona,
+            root.id,
+            package(persona, PackageKind::OneTime, ROOT),
+        )
+        .unwrap();
+    world.directory.persistent = Some((dir, persona));
+}
+
+#[when("取用單次套件後重新開啟 SQLite 目錄")]
+fn consume_durable_package(world: &mut ScenarioWorld) {
+    let (dir, persona) = world.directory.persistent.as_ref().unwrap();
+    let mut directory = reopen_directory(dir);
+    let requester = Requester {
+        account: FIRST,
+        persona: *persona,
+    };
+    assert_eq!(
+        directory
+            .take_key_package(requester, *persona, id(ROOT))
+            .unwrap(),
+        Some(package(*persona, PackageKind::OneTime, ROOT))
+    );
+}
+
+#[then("仍可驗證原有裝置紀錄且該套件不可重新提供")]
+fn confirm_durable_directory(world: &mut ScenarioWorld) {
+    let (dir, persona) = world.directory.persistent.as_ref().unwrap();
+    let mut directory = reopen_directory(dir);
+    let mut verified = VerifiedDeviceLog::new(*persona, device(ROOT));
+    verified
+        .update(&directory.device_log(*persona).unwrap())
+        .unwrap();
+    assert_eq!(verified.active_device(id(OTHER)), Some(device(OTHER)));
+    let requester = Requester {
+        account: FIRST,
+        persona: *persona,
+    };
+    assert!(directory
+        .take_key_package(requester, *persona, id(ROOT))
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        directory.upload_key_package(
+            FIRST,
+            *persona,
+            id(ROOT),
+            package(*persona, PackageKind::OneTime, ROOT)
+        ),
+        Err(DirectoryError)
+    );
+}
+
+fn reopen_directory(dir: &tempfile::TempDir) -> SqliteDirectory {
+    SqliteDirectory::new(rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap())
+        .unwrap()
 }
 
 #[given("兩個角色各有一台已登錄且持有簽章金鑰的裝置")]

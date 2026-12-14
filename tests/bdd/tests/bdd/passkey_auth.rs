@@ -1,0 +1,239 @@
+use std::{fmt, path::PathBuf};
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Request, StatusCode},
+    Router,
+};
+use cucumber::{given, then, when};
+use serde_json::{json, Value};
+use sovra_server::auth::{router, Config};
+use tower::ServiceExt;
+use webauthn_authenticator_rs::{
+    prelude::{Url, WebauthnAuthenticator},
+    softpasskey::SoftPasskey,
+};
+
+const ORIGIN: &str = "https://sovra.test";
+
+#[derive(cucumber::World, Default)]
+pub struct PasskeyWorld {
+    client: Option<Client>,
+}
+
+impl fmt::Debug for PasskeyWorld {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PasskeyWorld")
+            .finish_non_exhaustive()
+    }
+}
+
+struct Client {
+    _dir: tempfile::TempDir,
+    metadata: PathBuf,
+    router: Router,
+    authenticator: WebauthnAuthenticator<SoftPasskey>,
+    login: String,
+    assertion: Option<Value>,
+    session: Option<Value>,
+    replay_status: Option<StatusCode>,
+}
+
+impl Client {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = dir.path().join("metadata.db");
+        let connection = rusqlite::Connection::open(&metadata).unwrap();
+        connection
+            .execute_batch(concat!(
+                "PRAGMA application_id = 0x53564D44; PRAGMA user_version = 5;",
+                include_str!(
+                    "../../../../crates/sovra-server/migrations/metadata/005_passkeys.sql"
+                )
+            ))
+            .unwrap();
+        drop(connection);
+        let router = router(Config::new("sovra.test", ORIGIN).unwrap(), &metadata).unwrap();
+        Self {
+            _dir: dir,
+            metadata,
+            router,
+            authenticator: WebauthnAuthenticator::new(SoftPasskey::new(true)),
+            login: String::new(),
+            assertion: None,
+            session: None,
+            replay_status: None,
+        }
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        content: Option<Value>,
+        token: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(path);
+        if content.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = self
+            .router
+            .clone()
+            .oneshot(
+                request
+                    .body(content.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let json = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        (status, json)
+    }
+
+    async fn register(&mut self) {
+        let (status, options) = self
+            .request("POST", "/auth/register/start", None, None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let credential = self
+            .authenticator
+            .do_registration(
+                Url::parse(ORIGIN).unwrap(),
+                serde_json::from_value(options["options"].clone()).unwrap(),
+            )
+            .unwrap();
+        let (status, response) = self
+            .request(
+                "POST",
+                "/auth/register/finish",
+                Some(json!({ "flow": options["flow"], "credential": credential })),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(response.as_object().unwrap().len(), 1);
+        self.login = response["login"].as_str().unwrap().into();
+        let stored_account: String = rusqlite::Connection::open(&self.metadata)
+            .unwrap()
+            .query_row(
+                "SELECT lower(hex(account_id)) FROM passkey_account",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_ne!(self.login.replace('-', ""), stored_account);
+    }
+
+    fn reopen(&mut self) {
+        self.router = router(Config::new("sovra.test", ORIGIN).unwrap(), &self.metadata).unwrap();
+    }
+
+    async fn login(&mut self) {
+        let (status, options) = self
+            .request(
+                "POST",
+                "/auth/login/start",
+                Some(json!({ "login": self.login })),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let credential = self
+            .authenticator
+            .do_authentication(
+                Url::parse(ORIGIN).unwrap(),
+                serde_json::from_value(options["options"].clone()).unwrap(),
+            )
+            .unwrap();
+        let assertion = json!({ "flow": options["flow"], "credential": credential });
+        let (status, response) = self
+            .request("POST", "/auth/login/finish", Some(assertion.clone()), None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        self.assertion = Some(assertion);
+        self.session = Some(response);
+    }
+}
+
+#[given("已設定固定的 WebAuthn RP 與來源")]
+fn configured(world: &mut PasskeyWorld) {
+    world.client = Some(Client::new());
+}
+
+#[when("客戶端以同一個驗證器完成註冊及重啟後的登入")]
+async fn register_restart_login(world: &mut PasskeyWorld) {
+    let client = world.client.as_mut().unwrap();
+    client.register().await;
+    client.reopen();
+    client.login().await;
+}
+
+#[then("工作階段只對通過驗證的帳號有效")]
+async fn session_bound(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let token = client.session.as_ref().unwrap()["token"].as_str().unwrap();
+    assert_eq!(
+        client
+            .request("GET", "/auth/session", None, Some(token))
+            .await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(
+        client
+            .request("GET", "/auth/session", None, Some(&client.login))
+            .await,
+        (StatusCode::UNAUTHORIZED, Value::Null)
+    );
+}
+
+#[then("回應只包含公開登入代號與不透明工作階段憑證")]
+fn private_identity(world: &mut PasskeyWorld) {
+    let response = world.client.as_ref().unwrap().session.as_ref().unwrap();
+    assert_eq!(
+        response
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["expires_in", "token"]
+    );
+}
+
+#[given("已完成 passkey 註冊及登入")]
+async fn registered_and_logged_in(world: &mut PasskeyWorld) {
+    configured(world);
+    let client = world.client.as_mut().unwrap();
+    client.register().await;
+    client.login().await;
+}
+
+#[when("客戶端重送已完成的登入回應")]
+async fn retry_assertion(world: &mut PasskeyWorld) {
+    let client = world.client.as_mut().unwrap();
+    let (status, body) = client
+        .request("POST", "/auth/login/finish", client.assertion.clone(), None)
+        .await;
+    assert!(body.is_null());
+    client.replay_status = Some(status);
+}
+
+#[then("伺服器拒絕並且不發出工作階段憑證")]
+fn rejected(world: &mut PasskeyWorld) {
+    assert_eq!(
+        world.client.as_ref().unwrap().replay_status,
+        Some(StatusCode::UNAUTHORIZED)
+    );
+}

@@ -9,17 +9,23 @@ publish = false
 sovra-ports = { path = "../../crates/sovra-ports" }
 
 [dev-dependencies]
+axum = "0.8"
 cucumber = "0.22"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
 sovra-directory = { path = "../../crates/sovra-directory" }
+sovra-directory-sqlite = { path = "../../crates/sovra-directory-sqlite" }
 rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json = "1"
 sovra-queue = { path = "../../crates/sovra-queue" }
 sovra-queue-sqlite = { path = "../../crates/sovra-queue-sqlite" }
 sovra-protocol = { path = "../../crates/sovra-protocol" }
 sovra-sequencer = { path = "../../crates/sovra-sequencer" }
 sovra-sequencer-sqlite = { path = "../../crates/sovra-sequencer-sqlite" }
+sovra-server = { path = "../../crates/sovra-server" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
+tower = { version = "0.5", features = ["util"] }
+webauthn-authenticator-rs = { version = "=0.5.5", features = ["softpasskey"] }
 
 [[test]]
 name = "bdd"

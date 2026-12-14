@@ -8,6 +8,7 @@ use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration
 use axum::{http::StatusCode, routing::get, Router};
 use database::Databases;
 use r2::R2Config;
+use sovra_server::auth;
 use tokio::net::TcpListener;
 
 struct Config {
@@ -15,6 +16,7 @@ struct Config {
     metadata_db: PathBuf,
     queue_db: PathBuf,
     cold_storage: Option<R2Config>,
+    webauthn: Option<auth::Config>,
 }
 
 impl Config {
@@ -28,6 +30,7 @@ impl Config {
             metadata_db: db_path("SOVRA_METADATA_DB")?,
             queue_db: db_path("SOVRA_QUEUE_DB")?,
             cold_storage: R2Config::from_env()?,
+            webauthn: auth::Config::from_env()?,
         })
     }
 }
@@ -61,6 +64,10 @@ async fn run() -> Result<(), &'static str> {
             .map_err(|_| "initialize SQLite and cold storage")?;
 
     let router = Router::new().route("/healthz", get(|| async { StatusCode::OK }));
+    let router = match config.webauthn {
+        Some(config) => router.merge(auth::router(config, databases.metadata_path())?),
+        None => router,
+    };
     tracing::info!("server ready");
     let serve = async {
         axum::serve(listener, router)
