@@ -22,6 +22,19 @@ pub fn provision_registered_leaf(connection: &Connection, leaf: Leaf) -> Result<
     Ok(())
 }
 
+/// Stops a revoked device from being added to a group. Existing rosters change
+/// only through a commit.
+pub fn retire_registered_leaf(
+    connection: &Connection,
+    device: DeviceId,
+) -> Result<(), CommitError> {
+    storage(connection.execute(
+        "DELETE FROM sequencer_registered_leaves WHERE device_id = ?1",
+        [device.0.to_be_bytes()],
+    ))?;
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct SqliteSequencer {
     connection: Connection,

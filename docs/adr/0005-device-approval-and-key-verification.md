@@ -40,3 +40,9 @@
 - **速率限制**：passkey 註冊與登入路由依來源 IP（IPv6 取 /64）與全域限流，做成 router middleware，之後可改由 Cloudflare 承擔。全域額度讓 2 分鐘內的 challenge 數低於表格容量。
 - **表滿時淘汰最舊**：challenge 與 session 表滿了淘汰最舊的一筆。代價是 15 分鐘內登入超過 1,024 次時，最早的 session 會提前失效。
 - **限制**：全域額度是共用的，大量不同來源的攻擊仍可占滿額度。帳號列只限制建立速率，沒有總量上限。
+
+## 補充（#32，leaf 登錄）
+
+- **同一交易**：伺服器的裝置目錄在保存核准紀錄的交易中登錄 sequencer leaf，任一步失敗就整筆回復。目錄 adapter 只提供 hook，由 `sovra-server` 組裝兩個 adapter。
+- **撤銷**：撤銷時移除 leaf 登錄，之後無法被加入群組。已在名單內的 leaf 要靠 MLS Remove commit 移除；sequencer 目前不會拒絕它送出的 commit。
+- **種類**：經目錄核准的裝置一律登錄為成員。執行器的註冊流程尚未設計。
