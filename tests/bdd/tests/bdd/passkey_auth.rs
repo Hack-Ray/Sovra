@@ -1,7 +1,8 @@
-use std::{fmt, path::PathBuf};
+use std::{fmt, net::SocketAddr, path::PathBuf};
 
 use axum::{
     body::{to_bytes, Body},
+    extract::ConnectInfo,
     http::{header, Request, StatusCode},
     Router,
 };
@@ -38,6 +39,8 @@ struct Client {
     assertion: Option<Value>,
     session: Option<Value>,
     replay_status: Option<StatusCode>,
+    source: SocketAddr,
+    limited: Vec<(StatusCode, bool)>,
 }
 
 impl Client {
@@ -64,6 +67,8 @@ impl Client {
             assertion: None,
             session: None,
             replay_status: None,
+            source: SocketAddr::from(([192, 0, 2, 1], 40_000)),
+            limited: Vec::new(),
         }
     }
 
@@ -81,16 +86,11 @@ impl Client {
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
-        let response = self
-            .router
-            .clone()
-            .oneshot(
-                request
-                    .body(content.map_or_else(Body::empty, |value| Body::from(value.to_string())))
-                    .unwrap(),
-            )
-            .await
+        let mut request = request
+            .body(content.map_or_else(Body::empty, |value| Body::from(value.to_string())))
             .unwrap();
+        request.extensions_mut().insert(ConnectInfo(self.source));
+        let response = self.router.clone().oneshot(request).await.unwrap();
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let status = response.status();
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
@@ -236,4 +236,52 @@ fn rejected(world: &mut PasskeyWorld) {
         world.client.as_ref().unwrap().replay_status,
         Some(StatusCode::UNAUTHORIZED)
     );
+}
+
+#[when("同一來源持續要求註冊與登入直到超過速率限制")]
+async fn flood(world: &mut PasskeyWorld) {
+    let client = world.client.as_mut().unwrap();
+    for (path, body) in [
+        ("/auth/register/start", None),
+        ("/auth/login/start", Some(json!({ "login": client.login }))),
+    ] {
+        let mut limited = false;
+        for _ in 0..40 {
+            let mut request = Request::post(path);
+            if body.is_some() {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+            }
+            let mut request = request
+                .body(
+                    body.as_ref()
+                        .map_or_else(Body::empty, |value| Body::from(value.to_string())),
+                )
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(client.source));
+            let response = client.router.clone().oneshot(request).await.unwrap();
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                let retry = response.headers().contains_key(header::RETRY_AFTER);
+                client.limited.push((response.status(), retry));
+                limited = true;
+                break;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert!(limited, "{path} was never limited");
+    }
+}
+
+#[then("超出限制的要求收到 429 與重試時間")]
+fn throttled(world: &mut PasskeyWorld) {
+    assert_eq!(
+        world.client.as_ref().unwrap().limited,
+        [(StatusCode::TOO_MANY_REQUESTS, true); 2]
+    );
+}
+
+#[then("另一個來源仍可正常登入")]
+async fn other_source_logs_in(world: &mut PasskeyWorld) {
+    let client = world.client.as_mut().unwrap();
+    client.source = SocketAddr::from(([198, 51, 100, 2], 40_000));
+    client.login().await;
 }

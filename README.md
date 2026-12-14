@@ -36,6 +36,16 @@ SOVRA_QUEUE_DB=./queue.sqlite3 \
 cargo run -p sovra-server
 ```
 
+### 建置與執行依賴
+
+passkey 驗證使用 OpenSSL。建置需要 OpenSSL 開發套件與 `pkg-config`（Debian／Ubuntu：`libssl-dev`、`pkg-config`），執行環境需要 `libssl3`。
+
+### passkey 路由
+
+同時設定 `SOVRA_WEBAUTHN_RP_ID` 與 `SOVRA_WEBAUTHN_ORIGIN` 才會啟用。註冊與登入各有依來源 IP 與全域的速率限制，超過時回 429 與 `Retry-After`。限制與狀態存在單一程序的記憶體中，重啟後歸零。
+
+預設以 TCP 連線位址辨識來源。放在反向代理或 Cloudflare 後面時，所有使用者會算成同一個來源，需設定 `SOVRA_CLIENT_IP_HEADER`（Cloudflare 用 `cf-connecting-ip`）。伺服器會直接相信這個標頭，只有在用戶端無法繞過代理連到伺服器、且代理會覆寫該標頭時才可設定。
+
 以 `curl -i http://127.0.0.1:8080/healthz` 檢查服務是否回傳 HTTP 200。Unix 開發伺服器會在佇列資料庫旁建立 `queue.sqlite3.cold` 存放超量密文。重啟需要保留兩者。佇列資料庫與冷儲存目錄都不納入備份。其他平台會保留超量密文在原佇列，等待冷儲存 adapter。
 
 ### 使用 R2 冷儲存

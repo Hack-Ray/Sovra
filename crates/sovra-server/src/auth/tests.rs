@@ -219,16 +219,36 @@ async fn an_assertion_for_a_different_origin_issues_no_session() {
 }
 
 #[test]
-fn challenges_are_single_use_and_expired_values_make_room() {
-    let mut state = Expiring::new(1, CHALLENGE_TTL);
+fn challenges_are_single_use_and_a_full_table_drops_the_oldest() {
+    let mut state = Expiring::new(2, CHALLENGE_TTL);
     let now = Instant::now();
     assert_eq!(state.insert(1, 10, now), Ok(()));
-    assert_eq!(state.insert(2, 20, now), Err(Error::Unavailable));
-    assert_eq!(state.take(&1, now), Some(10));
+    assert_eq!(state.insert(2, 20, now + Duration::from_secs(1)), Ok(()));
+    assert_eq!(state.insert(2, 21, now), Err(Error::Unavailable));
+    assert_eq!(state.insert(3, 30, now + Duration::from_secs(2)), Ok(()));
     assert_eq!(state.take(&1, now), None);
-    assert_eq!(state.insert(3, 30, now), Ok(()));
+    assert_eq!(state.take(&2, now), Some(20));
+    assert_eq!(state.take(&2, now), None);
     assert_eq!(state.get(&3, now + CHALLENGE_TTL), None);
     assert_eq!(state.insert(4, 40, now + CHALLENGE_TTL), Ok(()));
+}
+
+#[tokio::test]
+async fn registration_waits_for_another_metadata_writer() {
+    let mut client = Client::new();
+    let other = Connection::open(&client.metadata).unwrap();
+    other
+        .query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    client.register().await;
+    writer.join().unwrap();
 }
 
 #[test]

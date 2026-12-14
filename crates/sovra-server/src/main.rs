@@ -70,9 +70,12 @@ async fn run() -> Result<(), &'static str> {
     };
     tracing::info!("server ready");
     let serve = async {
-        axum::serve(listener, router)
-            .await
-            .map_err(|_| "serve HTTP")
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .map_err(|_| "serve HTTP")
     };
     let maintenance = async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
