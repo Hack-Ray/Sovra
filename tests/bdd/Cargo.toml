@@ -18,6 +18,7 @@ sovra-queue-sqlite = { path = "../../crates/sovra-queue-sqlite" }
 sovra-protocol = { path = "../../crates/sovra-protocol" }
 sovra-sequencer = { path = "../../crates/sovra-sequencer" }
 sovra-sequencer-sqlite = { path = "../../crates/sovra-sequencer-sqlite" }
+tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
 
 [[test]]

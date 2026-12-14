@@ -8,4 +8,5 @@ publish.workspace = true
 [dependencies]
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
 getrandom = "0.2"
+sha2 = "0.10"
 sovra-protocol = { path = "../sovra-protocol" }

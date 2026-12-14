@@ -17,6 +17,11 @@
       | 記憶體 |
       | SQLite |
 
+  場景: 兩個 SQLite 連線同時提交同一個 epoch
+    假如兩個 SQLite 連線共用同一個 epoch 0 群組
+    當兩個連線各送出一筆在 epoch 0 建立的 commit
+    那麼只有一筆 commit 成功，另一筆看到目前 epoch 為 1
+
   場景大綱: 不存在的群組
     假如使用 <後端> sequencer
     當裝置 "A" 對群組 "X" 送出 commit

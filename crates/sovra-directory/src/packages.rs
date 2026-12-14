@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use sha2::{Digest, Sha256};
 use sovra_protocol::DeviceId;
 
 use crate::{verify, Device, DirectoryError, PersonaId};
@@ -19,6 +20,10 @@ pub struct KeyPackage {
 }
 
 impl KeyPackage {
+    pub fn content_hash(&self) -> [u8; 32] {
+        Sha256::digest(&self.bytes).into()
+    }
+
     pub fn signing_message(&self, persona: PersonaId, device: DeviceId) -> Vec<u8> {
         let purpose = match self.kind {
             PackageKind::OneTime => b"sovra/key-package/v2:".as_slice(),
@@ -56,14 +61,17 @@ pub(super) struct Packages {
 }
 
 impl Packages {
-    pub(super) fn upload(&mut self, package: KeyPackage) -> Result<(), DirectoryError> {
-        if self.spent.contains(&package.id)
-            || self.regular.contains_key(&package.id)
+    fn contains(&self, id: u128) -> bool {
+        self.spent.contains(&id)
+            || self.regular.contains_key(&id)
             || self
                 .last_resort
                 .as_ref()
-                .is_some_and(|current| current.id == package.id)
-        {
+                .is_some_and(|current| current.id == id)
+    }
+
+    pub(super) fn upload(&mut self, package: KeyPackage) -> Result<(), DirectoryError> {
+        if self.contains(package.id) {
             return Err(DirectoryError);
         }
         match package.kind {
@@ -76,6 +84,18 @@ impl Packages {
             PackageKind::LastResort => return Err(DirectoryError),
         }
         Ok(())
+    }
+
+    pub(super) fn can_rotate(&self, old_id: u128, new_id: u128) -> bool {
+        self.last_resort
+            .as_ref()
+            .is_some_and(|package| package.id == old_id)
+            && !self.contains(new_id)
+    }
+
+    pub(super) fn rotate(&mut self, old_id: u128, package: KeyPackage) {
+        self.spent.insert(old_id);
+        self.last_resort = Some(package);
     }
 
     pub(super) fn take(&mut self) -> Option<KeyPackage> {

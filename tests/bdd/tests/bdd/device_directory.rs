@@ -1,8 +1,9 @@
 use cucumber::{given, then, when};
 use ed25519_dalek::{Signer as _, SigningKey};
 use sovra_directory::{
-    AccountId, Approval, Device, DeviceEvent, Directory, DirectoryError, Enrollment, KeyPackage,
-    LogSeq, PackageKind, PersonaId, Requester, Revocation, VerifiedDeviceLog,
+    AccountId, Approval, Device, DeviceEvent, Directory, DirectoryError, Enrollment,
+    FallbackRotation, KeyPackage, LogPosition, PackageKind, PersonaId, Requester, Revocation,
+    VerifiedDeviceLog,
 };
 use sovra_protocol::DeviceId;
 
@@ -20,6 +21,7 @@ pub(crate) struct Fixture {
     personas: Option<(PersonaId, PersonaId)>,
     last: Option<Result<(), DirectoryError>>,
     retrieved: Vec<Option<KeyPackage>>,
+    rotated: Option<KeyPackage>,
 }
 
 impl Fixture {
@@ -40,14 +42,20 @@ impl Fixture {
 
     fn add(&mut self, device_key: u8) {
         let persona = self.first();
-        let seq = self.directory.next_log_seq(FIRST, persona).unwrap();
+        let position = self.position();
         self.directory
             .enroll_device(
                 FIRST,
                 persona,
-                enrollment(persona, seq, device_key, ROOT, id(device_key)),
+                enrollment(persona, position, device_key, ROOT, id(device_key)),
             )
             .unwrap();
+    }
+
+    fn position(&self) -> LogPosition {
+        self.directory
+            .next_log_position(FIRST, self.first())
+            .unwrap()
     }
 }
 
@@ -68,7 +76,7 @@ fn device(value: u8) -> Device {
 
 fn enrollment(
     persona: PersonaId,
-    seq: LogSeq,
+    position: LogPosition,
     value: u8,
     signer: u8,
     candidate: DeviceId,
@@ -83,13 +91,13 @@ fn enrollment(
         approval: Some(Approval {
             approver_device_id: approver,
             approval_sig: key(signer)
-                .sign(&device.approval_message(persona, seq, approver))
+                .sign(&device.approval_message_v2(persona, position, approver))
                 .to_bytes(),
         }),
         possession_sig: key(value)
-            .sign(&device.possession_message(persona, seq))
+            .sign(&device.possession_message(persona, position.seq))
             .to_bytes(),
-        log_seq: seq,
+        log_seq: position.seq,
     }
 }
 
@@ -146,19 +154,24 @@ fn accepted(world: &mut ScenarioWorld) {
 fn invalid_approval(world: &mut ScenarioWorld) {
     let fixture = &mut world.directory;
     let persona = fixture.first();
-    let valid = enrollment(persona, 2, NEW, ROOT, id(NEW));
+    let position = fixture.position();
+    let valid = enrollment(persona, position, NEW, ROOT, id(NEW));
     let mut modified = valid;
     modified.approval.as_mut().unwrap().approval_sig[0] ^= 1;
     let mut wrong_purpose = valid;
     wrong_purpose.possession_sig = key(NEW)
-        .sign(&valid.device.approval_message(persona, 2, id(ROOT)))
+        .sign(
+            &valid
+                .device
+                .approval_message_v2(persona, position, id(ROOT)),
+        )
         .to_bytes();
     let no_proof = Enrollment {
         possession_sig: [0; 64],
         ..valid
     };
-    let same_key = enrollment(persona, 2, ROOT, ROOT, id(NEW));
-    let other_signer = enrollment(persona, 2, NEW, OTHER, id(NEW));
+    let same_key = enrollment(persona, position, ROOT, ROOT, id(NEW));
+    let other_signer = enrollment(persona, position, NEW, OTHER, id(NEW));
     for record in [modified, wrong_purpose, no_proof, same_key, other_signer] {
         assert_eq!(
             fixture.directory.enroll_device(FIRST, persona, record),
@@ -181,10 +194,11 @@ fn rejected(world: &mut ScenarioWorld) {
 fn duplicate_id(world: &mut ScenarioWorld) {
     let fixture = &mut world.directory;
     let persona = fixture.first();
+    let position = fixture.position();
     fixture.last = Some(fixture.directory.enroll_device(
         FIRST,
         persona,
-        enrollment(persona, 2, NEW, ROOT, id(OTHER)),
+        enrollment(persona, position, NEW, ROOT, id(OTHER)),
     ));
 }
 
@@ -265,13 +279,16 @@ fn revoke(world: &mut ScenarioWorld) {
     let fixture = &mut world.directory;
     fixture.add(NEW);
     let persona = fixture.first();
+    let position = fixture.position();
     let mut record = Revocation {
         device: id(NEW),
         revoker: id(ROOT),
         signature: [0; 64],
-        log_seq: 3,
+        log_seq: position.seq,
     };
-    record.signature = key(ROOT).sign(&record.signing_message(persona)).to_bytes();
+    record.signature = key(ROOT)
+        .sign(&record.signing_message_v2(persona, position.previous_hash))
+        .to_bytes();
     fixture
         .directory
         .revoke_device(FIRST, persona, record)
@@ -297,7 +314,40 @@ fn verify_chain(world: &mut ScenarioWorld) {
         verifier.verify_key_package(id(NEW), &signed),
         Err(DirectoryError)
     );
-    assert!(matches!(events[2], DeviceEvent::Revoked(_)));
+    assert!(matches!(events[2], DeviceEvent::RevokedV2(_)));
+}
+
+#[when("第三台有效裝置簽署另一台裝置的撤銷")]
+fn peer_revocation(world: &mut ScenarioWorld) {
+    let fixture = &mut world.directory;
+    fixture.add(NEW);
+    fixture.add(4);
+    let persona = fixture.first();
+    let position = fixture.position();
+    let mut record = Revocation {
+        device: id(NEW),
+        revoker: id(4),
+        signature: [0; 64],
+        log_seq: position.seq,
+    };
+    record.signature = key(4)
+        .sign(&record.signing_message_v2(persona, position.previous_hash))
+        .to_bytes();
+    fixture.last = Some(fixture.directory.revoke_device(FIRST, persona, record));
+}
+
+#[then("目錄與客戶端都接受撤銷")]
+fn peer_revocation_is_accepted(world: &mut ScenarioWorld) {
+    let fixture = &world.directory;
+    let persona = fixture.first();
+    assert_eq!(fixture.last, Some(Ok(())));
+    assert_eq!(fixture.directory.device(persona, id(NEW)), None);
+    let mut verifier = VerifiedDeviceLog::new(persona, device(ROOT));
+    verifier
+        .update(fixture.directory.device_log(persona).unwrap())
+        .unwrap();
+    assert_eq!(verifier.active_device(id(NEW)), None);
+    assert_eq!(verifier.active_device(id(4)), Some(device(4)));
 }
 
 #[then("客戶端拒絕被修改或回退的紀錄")]
@@ -311,7 +361,7 @@ fn reject_modified_log(world: &mut ScenarioWorld) {
     assert_eq!(verifier.active_device(id(NEW)), None);
     let mut first_check = VerifiedDeviceLog::new(persona, device(ROOT));
     let mut forged = events.to_vec();
-    let DeviceEvent::Enrolled(ref mut record) = forged[1] else {
+    let DeviceEvent::EnrolledV2(ref mut record) = forged[1] else {
         panic!("expected enrollment")
     };
     record.approval.as_mut().unwrap().approval_sig[0] ^= 1;
@@ -330,9 +380,10 @@ fn reject_modified_log(world: &mut ScenarioWorld) {
 fn reject_revoked_approver(world: &mut ScenarioWorld) {
     let fixture = &mut world.directory;
     let persona = fixture.first();
+    let position = fixture.position();
     for record in [
-        enrollment(persona, 4, 4, NEW, id(4)),
-        enrollment(persona, 4, 4, ROOT, id(NEW)),
+        enrollment(persona, position, 4, NEW, id(4)),
+        enrollment(persona, position, 4, ROOT, id(NEW)),
     ] {
         assert_eq!(
             fixture.directory.enroll_device(FIRST, persona, record),
@@ -342,12 +393,54 @@ fn reject_revoked_approver(world: &mut ScenarioWorld) {
     assert_eq!(fixture.directory.device_log(persona).unwrap().len(), 3);
 }
 
+#[then("客戶端拒絕由已撤銷裝置簽署的下一筆核准")]
+fn client_rejects_revoked_approver(world: &mut ScenarioWorld) {
+    let fixture = &world.directory;
+    let persona = fixture.first();
+    let mut verifier = VerifiedDeviceLog::new(persona, device(ROOT));
+    let mut history = fixture.directory.device_log(persona).unwrap().to_vec();
+    verifier.update(&history).unwrap();
+    let position = verifier.next_log_position().unwrap();
+    assert_eq!(position, fixture.position());
+    history.push(DeviceEvent::EnrolledV2(enrollment(
+        persona,
+        position,
+        4,
+        NEW,
+        id(4),
+    )));
+    assert_eq!(verifier.update(&history), Err(DirectoryError));
+    assert_eq!(verifier.active_device(id(4)), None);
+    *history.last_mut().unwrap() =
+        DeviceEvent::EnrolledV2(enrollment(persona, position, 4, ROOT, id(4)));
+    verifier.update(&history).unwrap();
+    assert_eq!(verifier.active_device(id(4)), Some(device(4)));
+}
+
+#[when("既有裝置根據不同的紀錄雜湊簽署核准")]
+fn approval_of_wrong_prefix(world: &mut ScenarioWorld) {
+    let fixture = &mut world.directory;
+    let persona = fixture.first();
+    let mut position = fixture.position();
+    position.previous_hash[0] ^= 1;
+    let approval = enrollment(persona, position, NEW, ROOT, id(NEW));
+    assert_eq!(
+        fixture.directory.enroll_device(FIRST, persona, approval),
+        Err(DirectoryError)
+    );
+    let mut verifier = VerifiedDeviceLog::new(persona, device(ROOT));
+    let mut history = fixture.directory.device_log(persona).unwrap().to_vec();
+    verifier.update(&history).unwrap();
+    history.push(DeviceEvent::EnrolledV2(approval));
+    assert_eq!(verifier.update(&history), Err(DirectoryError));
+}
+
 #[when("將核准證據改用於其他角色或過期序號")]
 fn replay(world: &mut ScenarioWorld) {
     let fixture = &mut world.directory;
     let first = fixture.first();
     let second = fixture.second();
-    let approval = enrollment(first, 2, NEW, ROOT, id(NEW));
+    let approval = enrollment(first, fixture.position(), NEW, ROOT, id(NEW));
     assert_eq!(
         fixture.directory.enroll_device(SECOND, second, approval),
         Err(DirectoryError)
@@ -479,6 +572,114 @@ fn check_fallback(world: &mut ScenarioWorld) {
     ]
     .map(|kind| Some(package(fixture.first(), kind, ROOT)));
     assert_eq!(fixture.retrieved, expected);
+}
+
+#[when("裝置簽署輪替保留套件")]
+fn rotate_fallback(world: &mut ScenarioWorld) {
+    let fixture = &mut world.directory;
+    let persona = fixture.first();
+    let position = fixture.position();
+    let old = package(persona, PackageKind::LastResort, ROOT);
+    let mut next = KeyPackage {
+        id: 3,
+        bytes: vec![9, 8, 7],
+        ..old.clone()
+    };
+    next.signature = key(ROOT)
+        .sign(&next.signing_message(persona, id(ROOT)))
+        .to_bytes();
+    let mut rotation = FallbackRotation {
+        device: id(ROOT),
+        old_id: old.id,
+        new_id: next.id,
+        new_package_hash: next.content_hash(),
+        signature: [0; 64],
+        log_seq: position.seq,
+    };
+    rotation.signature = key(ROOT)
+        .sign(&rotation.signing_message(persona, position.previous_hash))
+        .to_bytes();
+    let mut different = next.clone();
+    different.bytes = vec![7, 8, 9];
+    different.signature = key(ROOT)
+        .sign(&different.signing_message(persona, id(ROOT)))
+        .to_bytes();
+    assert_eq!(
+        fixture
+            .directory
+            .rotate_fallback(FIRST, persona, rotation, different),
+        Err(DirectoryError)
+    );
+    assert_eq!(fixture.position(), position);
+    fixture
+        .directory
+        .rotate_fallback(FIRST, persona, rotation, next.clone())
+        .unwrap();
+    assert_eq!(
+        fixture
+            .directory
+            .rotate_fallback(FIRST, persona, rotation, next.clone()),
+        Err(DirectoryError)
+    );
+    assert_eq!(
+        fixture
+            .directory
+            .upload_key_package(FIRST, persona, id(ROOT), old),
+        Err(DirectoryError)
+    );
+    fixture.rotated = Some(next);
+}
+
+#[then("目錄回傳新保留套件且客戶端拒絕舊套件")]
+fn validate_rotation(world: &mut ScenarioWorld) {
+    let fixture = &mut world.directory;
+    let persona = fixture.first();
+    let requester = fixture.requester();
+    let old = package(persona, PackageKind::LastResort, ROOT);
+    let next = fixture.rotated.as_ref().unwrap();
+    assert_eq!(
+        fixture
+            .directory
+            .take_key_package(requester, persona, id(ROOT)),
+        Ok(Some(package(persona, PackageKind::OneTime, ROOT)))
+    );
+    assert_eq!(
+        fixture
+            .directory
+            .take_key_package(requester, persona, id(ROOT)),
+        Ok(Some(next.clone()))
+    );
+    let events = fixture.directory.device_log(persona).unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(DeviceEvent::FallbackRotated(_))
+    ));
+    let mut verifier = VerifiedDeviceLog::new(persona, device(ROOT));
+    verifier.update(&events[..events.len() - 1]).unwrap();
+    verifier.verify_key_package(id(ROOT), &old).unwrap();
+    verifier.update(events).unwrap();
+    verifier.verify_key_package(id(ROOT), next).unwrap();
+    assert_eq!(
+        verifier.verify_key_package(id(ROOT), &old),
+        Err(DirectoryError)
+    );
+
+    let position = verifier.next_log_position().unwrap();
+    let mut reuse = FallbackRotation {
+        device: id(ROOT),
+        old_id: next.id,
+        new_id: old.id,
+        new_package_hash: old.content_hash(),
+        signature: [0; 64],
+        log_seq: position.seq,
+    };
+    reuse.signature = key(ROOT)
+        .sign(&reuse.signing_message(persona, position.previous_hash))
+        .to_bytes();
+    let mut history = events.to_vec();
+    history.push(DeviceEvent::FallbackRotated(reuse));
+    assert_eq!(verifier.update(&history), Err(DirectoryError));
+    verifier.verify_key_package(id(ROOT), next).unwrap();
 }
 
 #[when("角色由伺服器配置並建立裝置清單")]
