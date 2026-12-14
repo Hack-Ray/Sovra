@@ -46,3 +46,8 @@
 - **同一交易**：伺服器的裝置目錄在保存核准紀錄的交易中登錄 sequencer leaf，任一步失敗就整筆回復。目錄 adapter 只提供 hook，由 `sovra-server` 組裝兩個 adapter。
 - **撤銷**：撤銷時移除 leaf 登錄，之後無法被加入群組。已在名單內的 leaf 要靠 MLS Remove commit 移除；在移除之前，sequencer 以 `UnregisteredSender` 拒絕它送出的 commit（#49）。
 - **種類**：經目錄核准的裝置一律登錄為成員。執行器的註冊流程尚未設計。
+
+## 補充（#51，一般訊息與佇列）
+
+- 一般訊息的寄件裝置須存在於群組名單與 leaf 登錄表。名單內但未登錄的裝置回傳 `UnregisteredSender`，收件清單只列出仍登錄的其他成員。SQLite 在同一讀取交易檢查群組與 leaf 登錄。
+- 撤銷後，有效成員仍可提交 MLS Remove。該 commit 完成前，撤銷裝置仍持有先前的 epoch 金鑰。遞送與續傳須檢查最新裝置狀態，並依 ADR-0002 清理待收紀錄。

@@ -50,11 +50,14 @@ impl Client {
         let connection = rusqlite::Connection::open(&metadata).unwrap();
         connection
             .execute_batch(concat!(
-                "PRAGMA application_id = 0x53564D44; PRAGMA user_version = 5;",
+                "PRAGMA application_id = 0x53564D44;",
                 include_str!(
                     "../../../../crates/sovra-server/migrations/metadata/005_passkeys.sql"
                 )
             ))
+            .unwrap();
+        connection
+            .pragma_update(None, "user_version", sovra_server::METADATA_SCHEMA_VERSION)
             .unwrap();
         drop(connection);
         let router = router(Config::new("sovra.test", ORIGIN).unwrap(), &metadata).unwrap();

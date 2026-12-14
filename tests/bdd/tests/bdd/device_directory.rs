@@ -839,16 +839,20 @@ fn client_checks_key_package(world: &mut ScenarioWorld) {
     );
 }
 
-fn server_metadata() -> (tempfile::TempDir, SqliteDirectory, PersonaId) {
+pub(crate) fn server_metadata() -> (tempfile::TempDir, SqliteDirectory, PersonaId) {
     let dir = tempfile::tempdir().unwrap();
     let connection = rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap();
     connection
-        .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 4;")
+        .pragma_update(None, "application_id", 0x5356_4D44)
+        .unwrap();
+    connection
+        .pragma_update(None, "user_version", sovra_server::METADATA_SCHEMA_VERSION)
         .unwrap();
     for schema in [
         sovra_sequencer_sqlite::SCHEMA,
         sovra_sequencer_sqlite::REGISTRY_SCHEMA,
         sovra_directory_sqlite::SCHEMA,
+        sovra_server::registry::QUEUE_REVOCATIONS_SCHEMA,
     ] {
         connection.execute_batch(schema).unwrap();
     }
@@ -865,7 +869,7 @@ fn server_metadata() -> (tempfile::TempDir, SqliteDirectory, PersonaId) {
     (dir, directory, persona)
 }
 
-fn approve_other(
+pub(crate) fn approve_other(
     directory: &mut SqliteDirectory,
     persona: PersonaId,
 ) -> Result<(), DirectoryError> {
@@ -904,7 +908,14 @@ fn revoke_approved(world: &mut ScenarioWorld) {
     let mut directory =
         open_directory(rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap())
             .unwrap();
-    let position = directory.next_log_position(FIRST, *persona).unwrap();
+    revoke_other(&mut directory, *persona).unwrap();
+}
+
+pub(crate) fn revoke_other(
+    directory: &mut SqliteDirectory,
+    persona: PersonaId,
+) -> Result<(), DirectoryError> {
+    let position = directory.next_log_position(FIRST, persona)?;
     let mut record = Revocation {
         device: id(OTHER),
         revoker: id(ROOT),
@@ -912,9 +923,9 @@ fn revoke_approved(world: &mut ScenarioWorld) {
         log_seq: position.seq,
     };
     record.signature = key(ROOT)
-        .sign(&record.signing_message_v2(*persona, position.previous_hash))
+        .sign(&record.signing_message_v2(persona, position.previous_hash))
         .to_bytes();
-    directory.revoke_device(FIRST, *persona, record).unwrap();
+    directory.revoke_device(FIRST, persona, record)
 }
 
 #[then("新的群組無法再加入該裝置")]
@@ -991,5 +1002,42 @@ fn root_removes_revoked(world: &mut ScenarioWorld) {
     assert_eq!(
         server_sequencer(dir).recipients(GroupId(1), id(ROOT)),
         Ok(vec![])
+    );
+}
+
+#[given("第三台裝置也獲核准且三台裝置都在同一群組")]
+fn create_group_with_third_device(world: &mut ScenarioWorld) {
+    let (dir, persona) = world.directory.persistent.as_ref().unwrap();
+    let mut directory =
+        open_directory(rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap())
+            .unwrap();
+    let position = directory.next_log_position(FIRST, *persona).unwrap();
+    directory
+        .enroll_device(
+            FIRST,
+            *persona,
+            enrollment(*persona, position, NEW, ROOT, id(NEW)),
+        )
+        .unwrap();
+    server_sequencer(dir)
+        .create_group(GroupId(1), id(ROOT), &[id(ROOT), id(OTHER), id(NEW)])
+        .unwrap();
+}
+
+#[then("撤銷的裝置不能寄送一般訊息")]
+fn revoked_cannot_send_application_messages(world: &mut ScenarioWorld) {
+    let (dir, _) = world.directory.persistent.as_ref().unwrap();
+    assert_eq!(
+        server_sequencer(dir).recipients(GroupId(1), id(OTHER)),
+        Err(CommitError::UnregisteredSender)
+    );
+}
+
+#[then("有效成員的收件名單排除撤銷的裝置")]
+fn recipient_list_keeps_active_members(world: &mut ScenarioWorld) {
+    let (dir, _) = world.directory.persistent.as_ref().unwrap();
+    assert_eq!(
+        server_sequencer(dir).recipients(GroupId(1), id(ROOT)),
+        Ok(vec![id(NEW)])
     );
 }
