@@ -9,7 +9,7 @@ use std::{
 
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -20,12 +20,40 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::*;
 
+mod rate_limit;
+
+use rate_limit::{Gate, Limiter, Quota};
+
 const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 const SESSION_TTL: Duration = Duration::from_secs(900);
 const MAX_CHALLENGES: usize = 1_024;
 const MAX_SESSIONS: usize = 1_024;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub struct Config(Webauthn);
+// Each ceremony is two requests (start, finish). The global quotas keep the
+// challenges issued within one CHALLENGE_TTL below MAX_CHALLENGES: a quota
+// admits at most three times `requests` in two windows.
+const REGISTER_PER_SOURCE: Quota = Quota {
+    requests: 10,
+    window: Duration::from_secs(600),
+};
+const REGISTER_GLOBAL: Quota = Quota {
+    requests: 60,
+    window: Duration::from_secs(60),
+};
+const LOGIN_PER_SOURCE: Quota = Quota {
+    requests: 30,
+    window: Duration::from_secs(60),
+};
+const LOGIN_GLOBAL: Quota = Quota {
+    requests: 300,
+    window: Duration::from_secs(60),
+};
+
+pub struct Config {
+    webauthn: Webauthn,
+    client_ip_header: Option<HeaderName>,
+}
 
 impl Config {
     pub fn from_env() -> Result<Option<Self>, &'static str> {
@@ -37,7 +65,15 @@ impl Config {
             (Some(id), Some(origin)) => {
                 let id = id.to_str().ok_or("invalid WebAuthn RP ID")?;
                 let origin = origin.to_str().ok_or("invalid WebAuthn origin")?;
-                Self::new(id, origin).map(Some)
+                let mut config = Self::new(id, origin)?;
+                if let Some(name) = env::var_os("SOVRA_CLIENT_IP_HEADER") {
+                    let name = name
+                        .to_str()
+                        .and_then(|name| name.parse().ok())
+                        .ok_or("invalid client IP header name")?;
+                    config = config.with_client_ip_header(name);
+                }
+                Ok(Some(config))
             }
             _ => Err("configure both WebAuthn settings"),
         }
@@ -59,12 +95,25 @@ impl Config {
         let webauthn = WebauthnBuilder::new(rp_id, &origin)
             .and_then(|builder| builder.rp_name("Sovra").timeout(CHALLENGE_TTL).build())
             .map_err(|_| "invalid WebAuthn RP configuration")?;
-        Ok(Self(webauthn))
+        Ok(Self {
+            webauthn,
+            client_ip_header: None,
+        })
+    }
+
+    /// Count rate limits against the address in this header instead of the
+    /// TCP peer. Use only behind a proxy that overwrites it.
+    pub fn with_client_ip_header(mut self, name: HeaderName) -> Self {
+        self.client_ip_header = Some(name);
+        self
     }
 }
 
 #[derive(Clone)]
-struct Auth(Arc<Mutex<Service>>);
+struct Auth {
+    service: Arc<Mutex<Service>>,
+    client_ip_header: Option<HeaderName>,
+}
 
 pub fn router(config: Config, metadata: &Path) -> Result<Router, &'static str> {
     Auth::open(config, metadata).map(routes)
@@ -75,6 +124,8 @@ impl Auth {
         let error = "open passkey metadata storage";
         let connection = Connection::open_with_flags(metadata, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|_| error)?;
+        // The sequencer and device directory write to the same file.
+        connection.busy_timeout(BUSY_TIMEOUT).map_err(|_| error)?;
         let role = connection
             .pragma_query_value(None, "application_id", |row| row.get::<_, i32>(0))
             .map_err(|_| error)?;
@@ -87,23 +138,44 @@ impl Auth {
         connection
             .prepare("SELECT login_id, account_id, credential_id, credential FROM passkey_account")
             .map_err(|_| error)?;
-        Ok(Self(Arc::new(Mutex::new(Service {
-            webauthn: config.0,
-            connection,
-            registrations: Expiring::new(MAX_CHALLENGES, CHALLENGE_TTL),
-            logins: Expiring::new(MAX_CHALLENGES, CHALLENGE_TTL),
-            sessions: Expiring::new(MAX_SESSIONS, SESSION_TTL),
-        }))))
+        Ok(Self {
+            service: Arc::new(Mutex::new(Service {
+                webauthn: config.webauthn,
+                connection,
+                registrations: Expiring::new(MAX_CHALLENGES, CHALLENGE_TTL),
+                logins: Expiring::new(MAX_CHALLENGES, CHALLENGE_TTL),
+                sessions: Expiring::new(MAX_SESSIONS, SESSION_TTL),
+            })),
+            client_ip_header: config.client_ip_header,
+        })
     }
 }
 
 fn routes(auth: Auth) -> Router {
-    Router::new()
+    // Registration and login have separate allowances, so a registration
+    // flood does not stop existing users from signing in.
+    let gate = |per_source, global| Gate {
+        limiter: Arc::new(Limiter::new(per_source, global)),
+        client_ip_header: auth.client_ip_header.clone(),
+    };
+    let register = Router::new()
         .route("/auth/register/start", post(register_start))
         .route("/auth/register/finish", post(register_finish))
+        .route_layer(middleware::from_fn_with_state(
+            gate(REGISTER_PER_SOURCE, REGISTER_GLOBAL),
+            rate_limit::limit,
+        ));
+    let login = Router::new()
         .route("/auth/login/start", post(login_start))
         .route("/auth/login/finish", post(login_finish))
+        .route_layer(middleware::from_fn_with_state(
+            gate(LOGIN_PER_SOURCE, LOGIN_GLOBAL),
+            rate_limit::limit,
+        ));
+    Router::new()
         .route("/auth/session", get(session))
+        .merge(register)
+        .merge(login)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn(no_store))
         .with_state(auth)
@@ -141,7 +213,7 @@ impl Auth {
         f: impl FnOnce(&mut Service) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         tokio::task::spawn_blocking(move || {
-            let mut service = self.0.lock().map_err(|_| Error::Unavailable)?;
+            let mut service = self.service.lock().map_err(|_| Error::Unavailable)?;
             // The WebAuthn SDK can trace parsed credential data on failures.
             tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
                 f(&mut service)
@@ -152,13 +224,14 @@ impl Auth {
     }
 }
 
+/// A bounded table of short-lived values. A full table drops its oldest entry.
 struct Expiring<K, V> {
     entries: HashMap<K, (Instant, V)>,
     capacity: usize,
     ttl: Duration,
 }
 
-impl<K: Eq + Hash, V> Expiring<K, V> {
+impl<K: Clone + Eq + Hash, V> Expiring<K, V> {
     fn new(capacity: usize, ttl: Duration) -> Self {
         Self {
             entries: HashMap::new(),
@@ -169,8 +242,15 @@ impl<K: Eq + Hash, V> Expiring<K, V> {
 
     fn insert(&mut self, key: K, value: V, now: Instant) -> Result<(), Error> {
         self.entries.retain(|_, (deadline, _)| *deadline > now);
-        if self.entries.len() >= self.capacity {
-            return Err(Error::Unavailable);
+        if self.entries.len() >= self.capacity && !self.entries.contains_key(&key) {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (deadline, _))| *deadline)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.entries.remove(&oldest);
+            }
         }
         match self.entries.entry(key) {
             Entry::Vacant(entry) => {
