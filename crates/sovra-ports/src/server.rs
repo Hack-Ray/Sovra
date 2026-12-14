@@ -59,7 +59,7 @@ pub trait ColdStorage: Send + Sync {
     /// Non-destructive read of the intact ciphertext.
     fn get(&self, key: ColdKey) -> Result<Vec<u8>, PortError>;
 
-    /// Succeed if the object has already been removed.
+    /// Retire the ciphertext. Succeed if it has already been retired.
     fn delete(&self, key: ColdKey) -> Result<(), PortError>;
 }
 

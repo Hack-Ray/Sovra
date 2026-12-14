@@ -7,7 +7,7 @@ use sovra_ports::{
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError};
-use std::time::Instant;
+use std::{ops::RangeInclusive, path::PathBuf, time::Instant};
 
 mod cold;
 
@@ -18,8 +18,13 @@ pub struct SqliteQueue {
     connection: Connection,
     application_quota: u32,
     clock: DedupClock,
-    cold_storage: Option<Box<dyn ColdStorage>>,
+    cold_storage: Option<ColdAdapter>,
     last_cold_job: Option<ColdKey>,
+}
+
+struct ColdAdapter {
+    storage: Box<dyn ColdStorage>,
+    external_lock: Option<PathBuf>,
 }
 
 impl SqliteQueue {
@@ -54,7 +59,28 @@ impl SqliteQueue {
             connection,
             application_quota,
             elapsed_seconds(),
-            Some(Box::new(cold_storage)),
+            Some(ColdAdapter {
+                storage: Box::new(cold_storage),
+                external_lock: None,
+            }),
+        )
+    }
+
+    /// Use a remote adapter that fences delayed writes when it retires an object.
+    pub fn with_external_cold_storage(
+        connection: Connection,
+        application_quota: u32,
+        cold_storage: impl ColdStorage + 'static,
+    ) -> Result<Self, QueueError> {
+        let lock_path = cold::external_lock_path(&connection)?;
+        Self::open(
+            connection,
+            application_quota,
+            elapsed_seconds(),
+            Some(ColdAdapter {
+                storage: Box::new(cold_storage),
+                external_lock: Some(lock_path),
+            }),
         )
     }
 
@@ -62,7 +88,7 @@ impl SqliteQueue {
         connection: Connection,
         application_quota: u32,
         sample_time: impl Fn() -> u64 + Send + 'static,
-        cold_storage: Option<Box<dyn ColdStorage>>,
+        cold_storage: Option<ColdAdapter>,
     ) -> Result<Self, QueueError> {
         let role: i32 = connection
             .pragma_query_value(None, "application_id", |row| row.get(0))
@@ -73,7 +99,7 @@ impl SqliteQueue {
         let version: i32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(io_error)?;
-        if version != 3 {
+        if !matches!(version, 3 | 4) {
             return Err(QueueError::InvalidDatabaseVersion);
         }
         if cold_storage.is_none() && cold::has_storage_state(&connection)? {
@@ -91,11 +117,18 @@ impl SqliteQueue {
         Ok(queue)
     }
 
-    /// Run one durable cold upload or cleanup. The local adapter is called inside
-    /// the transaction to serialize the object lifecycle with ACK and cold reads.
+    /// Run one durable cold upload or cleanup.
     pub fn maintain_cold_storage(&mut self) -> Result<bool, QueueError> {
-        let Some(storage) = self.cold_storage.as_deref() else {
+        let Some(adapter) = self.cold_storage.as_ref() else {
             return Ok(false);
+        };
+        let external = adapter.external_lock.is_some();
+        let _lock = match &adapter.external_lock {
+            Some(path) => match cold::try_lock(path)? {
+                Some(lock) => Some(lock),
+                None => return Ok(false),
+            },
+            None => None,
         };
         let tx = write(&mut self.connection)?;
         let Some(key) = cold::next_job(&tx, self.last_cold_job)? else {
@@ -106,10 +139,21 @@ impl SqliteQueue {
         cold::start_upload(&tx, key)?;
         tx.commit().map_err(io_error)?;
 
-        // ACK may have retired the job, or another connection may have run it.
-        let tx = write(&mut self.connection)?;
-        cold::perform(&tx, storage, key)?;
-        tx.commit().map_err(io_error)?;
+        if external {
+            if let Some(job) = cold::read_job(&self.connection, key)? {
+                job.run(adapter.storage.as_ref(), key)?;
+                let tx = write(&mut self.connection)?;
+                job.finish(&tx, key)?;
+                tx.commit().map_err(io_error)?;
+            }
+        } else {
+            let tx = write(&mut self.connection)?;
+            if let Some(job) = cold::read_job(&tx, key)? {
+                job.run(adapter.storage.as_ref(), key)?;
+                job.finish(&tx, key)?;
+            }
+            tx.commit().map_err(io_error)?;
+        }
         Ok(true)
     }
 
@@ -245,7 +289,7 @@ impl Queue for SqliteQueue {
             )
             .map_err(io_error)?;
         if !has_recipient {
-            prune(&tx, &group, now)?;
+            prune(&tx, &group, seq..=seq, now)?;
         }
         let outcome = append_outcome(&tx, &group, seq)?;
         tx.commit().map_err(io_error)?;
@@ -267,13 +311,36 @@ impl Queue for SqliteQueue {
                 .collect();
         }
 
-        // Re-read under the same lock used to retire and delete cold objects.
         drop(tx);
+        let adapter = self.cold_storage.as_ref().ok_or(QueueError::Unavailable)?;
+        if adapter.external_lock.is_some() {
+            let resolved: Vec<_> = rows
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.seq,
+                        entry.resolve(group, Some(adapter.storage.as_ref())),
+                    )
+                })
+                .collect();
+            let latest = cursor(
+                &self.connection,
+                &group.0.to_be_bytes(),
+                &device.0.to_be_bytes(),
+            )?
+            .ok_or(QueueError::NotAMember)? as u64;
+            return resolved
+                .into_iter()
+                .filter(|(seq, _)| seq.0 > latest)
+                .map(|(_, entry)| entry)
+                .collect();
+        }
+        // Local readers share the writer lock with maintenance.
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
             .map_err(io_error)?;
         pending_rows(&tx, group, device, limit)?
             .into_iter()
-            .map(|entry| entry.resolve(group, self.cold_storage.as_deref()))
+            .map(|entry| entry.resolve(group, Some(adapter.storage.as_ref())))
             .collect()
     }
 
@@ -307,11 +374,11 @@ impl Queue for SqliteQueue {
             )
             .map_err(io_error)?;
             tx.execute(
-                "DELETE FROM queue_overflow WHERE group_id = ?1 AND device_id = ?2 AND seq <= ?3",
-                params![group, device, upto],
+                "DELETE FROM queue_overflow WHERE group_id = ?1 AND device_id = ?2 AND seq BETWEEN ?3 AND ?4",
+                params![group, device, current + 1, upto],
             )
             .map_err(io_error)?;
-            prune(&tx, &group, now)?;
+            prune(&tx, &group, current + 1..=upto, now)?;
         }
         tx.commit().map_err(io_error)
     }
@@ -466,30 +533,35 @@ fn pending_rows(
     rows.collect::<Result<_, _>>().map_err(io_error)
 }
 
-fn prune(connection: &Connection, group: &[u8; 16], now: i64) -> Result<(), QueueError> {
-    cold::retire_finished(connection, group)?;
-    cold::release_local_payloads(connection, group, None)?;
+fn prune(
+    connection: &Connection,
+    group: &[u8; 16],
+    seq: RangeInclusive<i64>,
+    now: i64,
+) -> Result<(), QueueError> {
+    cold::retire_finished(connection, group, &seq)?;
+    cold::release_local_payloads(connection, group, &seq)?;
 
     for table in ["queue_application", "queue_handshake"] {
         connection
             .execute(
                 &format!(
-                    "DELETE FROM {table} AS entry WHERE group_id = ?1
+                    "DELETE FROM {table} AS entry WHERE group_id = ?1 AND entry.seq BETWEEN ?2 AND ?3
                      AND NOT EXISTS (SELECT 1 FROM queue_members AS recipient
                                      WHERE recipient.group_id = entry.group_id
                                      AND recipient.cursor < entry.seq
                                      AND recipient.device_id != entry.sender)"
                 ),
-                [group],
+                params![group, seq.start(), seq.end()],
             )
             .map_err(io_error)?;
     }
     connection.execute(
-        "UPDATE queue_message_ids AS id SET completed_at = ?2
-         WHERE id.group_id = ?1 AND id.completed_at IS NULL
+        "UPDATE queue_message_ids AS id SET completed_at = ?4
+         WHERE id.group_id = ?1 AND id.seq BETWEEN ?2 AND ?3 AND id.completed_at IS NULL
          AND NOT EXISTS (SELECT 1 FROM queue_application WHERE group_id = id.group_id AND seq = id.seq)
          AND NOT EXISTS (SELECT 1 FROM queue_handshake WHERE group_id = id.group_id AND seq = id.seq)",
-        params![group, now],
+        params![group, seq.start(), seq.end(), now],
     ).map_err(io_error)?;
     Ok(())
 }
@@ -600,7 +672,7 @@ fn release_group_backlog(
             params![group, device],
         )
         .map_err(io_error)?;
-    prune(connection, group, now)
+    prune(connection, group, 1..=i64::MAX, now)
 }
 
 #[cfg(test)]

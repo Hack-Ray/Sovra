@@ -1,4 +1,29 @@
 use super::*;
+use std::{fs, fs::File, fs::TryLockError, path::Path};
+
+pub(super) fn external_lock_path(connection: &Connection) -> Result<PathBuf, QueueError> {
+    let database = connection.path().ok_or(QueueError::Unavailable)?;
+    let mut lock = fs::canonicalize(database)
+        .map_err(|_| QueueError::Unavailable)?
+        .into_os_string();
+    lock.push(".cold.lock");
+    Ok(PathBuf::from(lock))
+}
+
+pub(super) fn try_lock(path: &Path) -> Result<Option<File>, QueueError> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|_| QueueError::Unavailable)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(_)) => Err(QueueError::Unavailable),
+    }
+}
 
 pub(super) fn has_storage_state(connection: &Connection) -> Result<bool, QueueError> {
     connection
@@ -70,58 +95,77 @@ pub(super) fn start_upload(connection: &Connection, key: ColdKey) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn perform(
-    connection: &Connection,
-    storage: &dyn ColdStorage,
-    key: ColdKey,
-) -> Result<(), QueueError> {
-    let state: Option<String> = connection
+pub(super) enum Job {
+    Upload(Vec<u8>),
+    Retire,
+}
+
+pub(super) fn read_job(connection: &Connection, key: ColdKey) -> Result<Option<Job>, QueueError> {
+    let job: Option<(String, Option<Vec<u8>>)> = connection
         .query_row(
-            "SELECT state FROM queue_cold WHERE group_id = ?1 AND seq = ?2",
+            "SELECT job.state, CASE WHEN job.state = 'uploading' THEN (
+                 SELECT ciphertext FROM queue_application WHERE group_id = ?1 AND seq = ?2
+             ) END
+             FROM queue_cold job WHERE job.group_id = ?1 AND job.seq = ?2",
             params![key.group.0.to_be_bytes(), key.seq.0],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(io_error)?;
-    match state.as_deref() {
-        Some("uploading") => confirm(connection, storage, key),
-        Some("retired") => delete(connection, storage, key),
-        Some("confirmed") | None => Ok(()),
+    match job {
+        Some((state, Some(ciphertext))) if state == "uploading" => {
+            Ok(Some(Job::Upload(ciphertext)))
+        }
+        Some((state, _)) if state == "retired" => Ok(Some(Job::Retire)),
+        Some((state, _)) if state == "confirmed" => Ok(None),
+        None => Ok(None),
         _ => Err(QueueError::Unavailable),
     }
 }
 
-fn confirm(
-    connection: &Connection,
-    storage: &dyn ColdStorage,
-    key: ColdKey,
-) -> Result<(), QueueError> {
-    let group = key.group.0.to_be_bytes();
-    let ciphertext: Vec<u8> = connection
-        .query_row(
-            "SELECT ciphertext FROM queue_application WHERE group_id = ?1 AND seq = ?2",
-            params![group, key.seq.0],
-            |row| row.get(0),
-        )
-        .map_err(io_error)?;
-    storage
-        .put_once(key, &ciphertext)
-        .map_err(|_| QueueError::Unavailable)?;
-    connection
-        .execute(
-            "UPDATE queue_cold SET state = 'confirmed' WHERE group_id = ?1 AND seq = ?2",
-            params![group, key.seq.0],
-        )
-        .map_err(io_error)?;
-    release_local_payloads(connection, &group, Some(key.seq))
+impl Job {
+    pub(super) fn run(&self, storage: &dyn ColdStorage, key: ColdKey) -> Result<(), QueueError> {
+        match self {
+            Self::Upload(ciphertext) => storage.put_once(key, ciphertext),
+            Self::Retire => storage.delete(key),
+        }
+        .map_err(|_| QueueError::Unavailable)
+    }
+
+    pub(super) fn finish(self, connection: &Connection, key: ColdKey) -> Result<(), QueueError> {
+        let group = key.group.0.to_be_bytes();
+        let seq = i64::try_from(key.seq.0).map_err(|_| QueueError::Unavailable)?;
+        match self {
+            Self::Upload(_) => {
+                let updated = connection
+                    .execute(
+                        "UPDATE queue_cold SET state = 'confirmed'
+                         WHERE group_id = ?1 AND seq = ?2 AND state = 'uploading'",
+                        params![group, seq],
+                    )
+                    .map_err(io_error)?;
+                if updated != 0 {
+                    release_local_payloads(connection, &group, &(seq..=seq))?;
+                }
+            }
+            Self::Retire => {
+                connection
+                    .execute(
+                        "DELETE FROM queue_cold WHERE group_id = ?1 AND seq = ?2 AND state = 'retired'",
+                        params![group, seq],
+                    )
+                    .map_err(io_error)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn release_local_payloads(
     connection: &Connection,
     group: &[u8; 16],
-    seq: Option<Seq>,
+    seq: &RangeInclusive<i64>,
 ) -> Result<(), QueueError> {
-    let (first, last) = seq.map_or((1, i64::MAX as u64), |seq| (seq.0, seq.0));
     connection
         .execute(
             "UPDATE queue_application AS entry SET ciphertext = NULL
@@ -142,13 +186,17 @@ pub(super) fn release_local_payloads(
                            AND deferred.device_id = recipient.device_id
                      )
                )",
-            params![group, first, last],
+            params![group, seq.start(), seq.end()],
         )
         .map_err(io_error)?;
     Ok(())
 }
 
-pub(super) fn retire_finished(connection: &Connection, group: &[u8; 16]) -> Result<(), QueueError> {
+pub(super) fn retire_finished(
+    connection: &Connection,
+    group: &[u8; 16],
+    seq: &RangeInclusive<i64>,
+) -> Result<(), QueueError> {
     for action in [
         "DELETE FROM queue_cold AS job WHERE job.state = 'pending'",
         "UPDATE queue_cold AS job SET state = 'retired' WHERE job.state IN ('uploading', 'confirmed')",
@@ -156,29 +204,14 @@ pub(super) fn retire_finished(connection: &Connection, group: &[u8; 16]) -> Resu
         connection
             .execute(
                 &format!(
-                    "{action} AND job.group_id = ?1 AND NOT EXISTS (
+                    "{action} AND job.group_id = ?1 AND job.seq BETWEEN ?2 AND ?3 AND NOT EXISTS (
                          SELECT 1 FROM queue_overflow AS deferred
                          WHERE deferred.group_id = job.group_id AND deferred.seq = job.seq
                      )"
                 ),
-                [group],
+                params![group, seq.start(), seq.end()],
             )
             .map_err(io_error)?;
     }
-    Ok(())
-}
-
-fn delete(
-    connection: &Connection,
-    storage: &dyn ColdStorage,
-    key: ColdKey,
-) -> Result<(), QueueError> {
-    storage.delete(key).map_err(|_| QueueError::Unavailable)?;
-    connection
-        .execute(
-            "DELETE FROM queue_cold WHERE group_id = ?1 AND seq = ?2",
-            params![key.group.0.to_be_bytes(), key.seq.0],
-        )
-        .map_err(io_error)?;
     Ok(())
 }

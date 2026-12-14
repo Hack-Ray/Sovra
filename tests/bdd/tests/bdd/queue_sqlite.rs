@@ -1,10 +1,13 @@
 use std::{
     collections::HashMap,
-    fmt,
+    fmt, fs,
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
+    thread,
+    time::Duration,
 };
 
 use cucumber::{given, then, when};
@@ -26,6 +29,7 @@ pub struct QueueWorld {
     result: Option<Result<AppendOutcome, AppendError>>,
     delivered: Vec<(Seq, Envelope)>,
     cold: TestColdStorage,
+    external: Option<ExternalQueueDirectory>,
 }
 
 impl fmt::Debug for QueueWorld {
@@ -75,6 +79,13 @@ fn seed_with_quota(world: &mut QueueWorld, quota: u32) {
     let id = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
     let uri = format!("file:sovra-queue-bdd-{id}?mode=memory&cache=shared");
     let connection = Connection::open(&uri).unwrap();
+    migrate_queue(&connection);
+    world.inspect = Some(Connection::open(uri).unwrap());
+    let queue = SqliteQueue::with_cold_storage(connection, quota, world.cold.clone()).unwrap();
+    add_devices(world, queue);
+}
+
+fn migrate_queue(connection: &Connection) {
     connection
         .execute_batch(concat!(
             include_str!("../../../../crates/sovra-server/migrations/queue/001_init.sql"),
@@ -82,12 +93,57 @@ fn seed_with_quota(world: &mut QueueWorld, quota: u32) {
             include_str!("../../../../crates/sovra-server/migrations/queue/003_cold_handoff.sql"),
         ))
         .unwrap();
-    world.inspect = Some(Connection::open(uri).unwrap());
-    let mut queue = SqliteQueue::with_cold_storage(connection, quota, world.cold.clone()).unwrap();
+}
+
+fn add_devices(world: &mut QueueWorld, mut queue: SqliteQueue) {
     for device in [A, B, C] {
         queue.add_member(GROUP, device).unwrap();
     }
     world.queue = Some(queue);
+}
+
+struct ExternalQueueDirectory(PathBuf);
+
+impl ExternalQueueDirectory {
+    fn connect(&self) -> Connection {
+        let connection = Connection::open(self.0.join("queue.db")).unwrap();
+        connection.busy_timeout(Duration::from_millis(250)).unwrap();
+        connection
+    }
+}
+
+impl Drop for ExternalQueueDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[given("群組使用外部冷儲存且熱佇列上限為 1 則")]
+fn seed_external(world: &mut QueueWorld) {
+    static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+    let directory = ExternalQueueDirectory(
+        std::env::temp_dir().join(format!("sovra-queue-external-{}-{id}", std::process::id())),
+    );
+    fs::create_dir(&directory.0).unwrap();
+    let connection = directory.connect();
+    connection
+        .pragma_update(None, "journal_mode", "WAL")
+        .unwrap();
+    migrate_queue(&connection);
+    world.inspect = Some(directory.connect());
+    world.external = Some(directory);
+    let queue = open_external(world);
+    add_devices(world, queue);
+}
+
+fn open_external(world: &QueueWorld) -> SqliteQueue {
+    SqliteQueue::with_external_cold_storage(
+        world.external.as_ref().unwrap().connect(),
+        1,
+        world.cold.clone(),
+    )
+    .unwrap()
 }
 
 #[when(regex = r"^A (?:送出|重送)一般訊息 (\d+)$")]
@@ -245,10 +301,36 @@ struct TestColdStorage(Arc<Mutex<TestColdState>>);
 struct TestColdState {
     objects: HashMap<ColdKey, Vec<u8>>,
     lose_confirmation: bool,
+    put_pause: Option<IoPause>,
+    get_pause: Option<IoPause>,
+}
+
+struct IoPause {
+    started: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl IoPause {
+    fn pair() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started, wait_for_io) = mpsc::channel();
+        let (resume_io, release) = mpsc::channel();
+        (Self { started, release }, wait_for_io, resume_io)
+    }
+
+    fn wait(self) {
+        self.started.send(()).unwrap();
+        self.release.recv_timeout(IO_TIMEOUT).unwrap();
+    }
 }
 
 impl ColdStorage for TestColdStorage {
     fn put_once(&self, key: ColdKey, ciphertext: &[u8]) -> Result<(), PortError> {
+        let pause = self.0.lock().unwrap().put_pause.take();
+        if let Some(pause) = pause {
+            pause.wait();
+        }
         let mut state = self.0.lock().unwrap();
         if state
             .objects
@@ -265,6 +347,10 @@ impl ColdStorage for TestColdStorage {
     }
 
     fn get(&self, key: ColdKey) -> Result<Vec<u8>, PortError> {
+        let pause = self.0.lock().unwrap().get_pause.take();
+        if let Some(pause) = pause {
+            pause.wait();
+        }
         self.0
             .lock()
             .unwrap()
@@ -278,6 +364,74 @@ impl ColdStorage for TestColdStorage {
         self.0.lock().unwrap().objects.remove(&key);
         Ok(())
     }
+}
+
+#[when("冷端寫入暫停時 B 確認收到序號 2 且 C 讀取待收訊息")]
+fn acknowledge_while_put_paused(world: &mut QueueWorld) {
+    let (ack, pending) = with_paused_put(world, |world| {
+        let ack = world.queue().ack(GROUP, B, Seq(2));
+        let pending = world.pending_at_c();
+        (ack, pending)
+    });
+    assert_eq!(ack, Ok(()));
+    assert_eq!(pending, [Seq(1), Seq(2)]);
+}
+
+fn with_paused_put<T>(world: &mut QueueWorld, during_put: impl FnOnce(&mut QueueWorld) -> T) -> T {
+    let mut writer = open_external(world);
+    let (pause, started, resume) = IoPause::pair();
+    world.cold.0.lock().unwrap().put_pause = Some(pause);
+    let upload = thread::spawn(move || writer.maintain_cold_storage());
+    started.recv_timeout(IO_TIMEOUT).unwrap();
+    let result = during_put(world);
+    resume.send(()).unwrap();
+    assert_eq!(upload.join().unwrap(), Ok(true));
+    result
+}
+
+#[when("冷端寫入暫停時 B 與 C 都確認收到序號 2")]
+fn last_ack_while_put_paused(world: &mut QueueWorld) {
+    let (ack_b, ack_c, maintenance) = with_paused_put(world, |world| {
+        let ack_b = world.queue().ack(GROUP, B, Seq(2));
+        let ack_c = world.queue().ack(GROUP, C, Seq(2));
+        let maintenance = world.queue().maintain_cold_storage();
+        (ack_b, ack_c, maintenance)
+    });
+    assert_eq!(ack_b, Ok(()));
+    assert_eq!(ack_c, Ok(()));
+    assert_eq!(maintenance, Ok(false));
+}
+
+#[then("上傳完成後下一輪仍能清理冷物件")]
+fn finish_retirement_after_put(world: &mut QueueWorld) {
+    assert_eq!(world.cold.0.lock().unwrap().objects.len(), 1);
+    assert_eq!(world.queue().maintain_cold_storage(), Ok(true));
+    assert!(world.cold.0.lock().unwrap().objects.is_empty());
+    assert!(world.pending_at_c().is_empty());
+}
+
+#[when("冷端讀取暫停時 C 從另一連線確認收到序號 2 並清理冷物件")]
+fn acknowledge_while_get_paused(world: &mut QueueWorld) {
+    let reader = open_external(world);
+    let (pause, started, resume) = IoPause::pair();
+    world.cold.0.lock().unwrap().get_pause = Some(pause);
+    let pending = thread::spawn(move || reader.pending(GROUP, C, 2));
+    started.recv_timeout(IO_TIMEOUT).unwrap();
+
+    let ack = world.queue().ack(GROUP, C, Seq(2));
+    let retire = world.queue().maintain_cold_storage();
+    resume.send(()).unwrap();
+    let pending = pending.join().unwrap();
+    assert_eq!(ack, Ok(()));
+    assert_eq!(retire, Ok(true));
+    assert!(world.cold.0.lock().unwrap().objects.is_empty());
+    world.delivered = pending.unwrap();
+}
+
+#[then("暫停的讀取完成後 C 不會再次收到已確認的訊息")]
+fn no_duplicate_after_ack(world: &mut QueueWorld) {
+    assert!(world.delivered.is_empty());
+    assert!(world.pending_at_c().is_empty());
 }
 
 #[when("冷儲存寫入後未回覆成功")]
