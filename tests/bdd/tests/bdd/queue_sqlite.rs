@@ -16,6 +16,9 @@ use sovra_ports::server::{ColdKey, ColdStorage, PortError};
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError};
 use sovra_queue_sqlite::SqliteQueue;
+use sovra_server::registry::apply_queue_revocations;
+
+use crate::device_directory::{approve_other, revoke_other, server_metadata};
 
 const A: DeviceId = DeviceId(1);
 const B: DeviceId = DeviceId(2);
@@ -30,6 +33,7 @@ pub struct QueueWorld {
     delivered: Vec<(Seq, Envelope)>,
     cold: TestColdStorage,
     external: Option<ExternalQueueDirectory>,
+    revocations: Option<tempfile::TempDir>,
 }
 
 impl fmt::Debug for QueueWorld {
@@ -219,6 +223,83 @@ fn first_is_still_queued(world: &mut QueueWorld) {
 
 #[then(regex = r#"^"m1" 可以被刪除$"#)]
 fn first_can_be_deleted(world: &mut QueueWorld) {
+    cleared(world);
+}
+
+#[given("一則密文仍有兩台裝置待收")]
+fn queue_with_two_pending_devices(world: &mut QueueWorld) {
+    seed_external(world);
+    first_message(world);
+    for device in [B, C] {
+        assert_eq!(world.queue().pending(GROUP, device, 10).unwrap().len(), 1);
+    }
+}
+
+fn revoke_recipient(world: &mut QueueWorld) {
+    let (metadata, mut directory, persona) = server_metadata();
+    approve_other(&mut directory, persona).unwrap();
+    revoke_other(&mut directory, persona).unwrap();
+    world.revocations = Some(metadata);
+}
+
+fn revocations(world: &QueueWorld) -> Connection {
+    let metadata = world
+        .revocations
+        .as_ref()
+        .unwrap()
+        .path()
+        .join("metadata.db");
+    Connection::open(metadata).unwrap()
+}
+
+#[when("撤銷其中一台裝置並清理佇列")]
+fn revoke_and_clean(world: &mut QueueWorld) {
+    revoke_recipient(world);
+    let metadata = revocations(world);
+    apply_queue_revocations(&metadata, world.queue()).unwrap();
+    apply_queue_revocations(&metadata, world.queue()).unwrap();
+}
+
+#[when("裝置撤銷成功但佇列暫時無法寫入")]
+fn temporary_queue_write_failure(world: &mut QueueWorld) {
+    revoke_recipient(world);
+    let metadata = revocations(world);
+    let writer = world.external.as_ref().unwrap().connect();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        apply_queue_revocations(&metadata, world.queue()),
+        Err(QueueError::Unavailable)
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+}
+
+#[when("重新開啟兩個資料庫並重試清理")]
+fn reopen_and_clean(world: &mut QueueWorld) {
+    drop(world.queue.take());
+    world.queue = Some(open_external(world));
+    let metadata = revocations(world);
+    apply_queue_revocations(&metadata, world.queue()).unwrap();
+}
+
+#[then("另一台裝置仍可接收該密文")]
+fn intact_after_revocation(world: &mut QueueWorld) {
+    assert_eq!(
+        world.queue().pending(GROUP, B, 10),
+        Err(QueueError::NotAMember)
+    );
+    let pending = world.queue().pending(GROUP, C, 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].0, Seq(1));
+    assert_eq!(pending[0].1.ciphertext, 1_u128.to_be_bytes());
+    assert_eq!(
+        world.queue().add_member(GROUP, B),
+        Err(QueueError::DeviceDeactivated)
+    );
+}
+
+#[then("剩餘裝置確認後密文可從佇列移除")]
+fn remove_revocation_scenario_message(world: &mut QueueWorld) {
+    ack(world, 'C', 1);
     cleared(world);
 }
 

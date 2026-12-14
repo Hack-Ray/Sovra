@@ -132,7 +132,7 @@ impl Auth {
         let version = connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
             .map_err(|_| error)?;
-        if role != 0x5356_4D44 || version != 5 {
+        if role != 0x5356_4D44 || version != crate::METADATA_SCHEMA_VERSION {
             return Err(error);
         }
         connection

@@ -31,7 +31,9 @@ impl Client {
         connection
             .pragma_update(None, "application_id", 0x5356_4D44)
             .unwrap();
-        connection.pragma_update(None, "user_version", 5).unwrap();
+        connection
+            .pragma_update(None, "user_version", crate::METADATA_SCHEMA_VERSION)
+            .unwrap();
         connection
             .execute_batch(include_str!("../../migrations/metadata/005_passkeys.sql"))
             .unwrap();
@@ -263,6 +265,8 @@ fn auth_never_creates_or_opens_a_nonmetadata_database() {
     connection
         .pragma_update(None, "application_id", 0x5356_5155)
         .unwrap();
-    connection.pragma_update(None, "user_version", 5).unwrap();
+    connection
+        .pragma_update(None, "user_version", crate::METADATA_SCHEMA_VERSION)
+        .unwrap();
     assert!(router(config(), &metadata).is_err());
 }

@@ -76,7 +76,7 @@ pub trait Sequencer {
         change: MembershipChange<'_>,
     ) -> Result<Epoch, CommitError>;
 
-    /// Verify the sender and derive the other devices from the stored group roster.
+    /// Resolve application-message recipients from registered devices on the roster.
     fn recipients(
         &mut self,
         group: GroupId,
@@ -256,7 +256,12 @@ impl Sequencer for InMemorySequencer {
         sender: DeviceId,
     ) -> Result<Vec<DeviceId>, CommitError> {
         let (_, membership) = self.groups.get(&group).ok_or(CommitError::UnknownGroup)?;
-        membership.recipients(sender)
+        let mut recipients = membership.recipients(sender)?;
+        if !self.registry.contains_key(&sender) {
+            return Err(CommitError::UnregisteredSender);
+        }
+        recipients.retain(|device| self.registry.contains_key(device));
+        Ok(recipients)
     }
 }
 
@@ -336,14 +341,20 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_sender_cannot_commit_but_can_be_removed() {
-        let registry = [A, B].map(|device| Leaf {
+    fn a_retired_device_cannot_send_or_receive_but_can_be_removed() {
+        let registry = [A, B, C].map(|device| Leaf {
             device,
             kind: LeafKind::Member,
         });
         let mut sequencer = InMemorySequencer::new(MembershipLimits::default(), registry);
-        sequencer.create_group(GROUP, A, &[A, B]).unwrap();
+        sequencer.create_group(GROUP, A, &[A, B, C]).unwrap();
+        assert_eq!(sequencer.recipients(GROUP, A), Ok(vec![B, C]));
         sequencer.retire(B);
+        assert_eq!(
+            sequencer.recipients(GROUP, B),
+            Err(CommitError::UnregisteredSender)
+        );
+        assert_eq!(sequencer.recipients(GROUP, A), Ok(vec![C]));
         for seen in [Epoch(0), Epoch(7)] {
             assert_eq!(
                 sequencer.accept_commit(GROUP, seen, B, MembershipChange::default()),
@@ -362,6 +373,7 @@ mod tests {
             ),
             Ok(Epoch(1))
         );
+        assert_eq!(sequencer.recipients(GROUP, B), Err(CommitError::NotAMember));
     }
 
     #[test]

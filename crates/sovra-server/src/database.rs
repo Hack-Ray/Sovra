@@ -21,6 +21,7 @@ pub struct Databases {
     metadata_path: PathBuf,
     _directory: SqliteDirectory,
     _sequencer: SqliteSequencer,
+    queue_revocations: Connection,
     queue: SqliteQueue,
 }
 
@@ -30,6 +31,9 @@ impl Databases {
     }
 
     pub fn maintain_queue(&mut self) {
+        if registry::apply_queue_revocations(&self.queue_revocations, &mut self.queue).is_err() {
+            tracing::warn!("queue revocation cleanup failed");
+        }
         if self.queue.expire_dedup().is_err() {
             tracing::warn!("queue dedup maintenance failed");
         }
@@ -72,6 +76,7 @@ impl Databases {
                 sovra_sequencer_sqlite::REGISTRY_SCHEMA,
                 sovra_directory_sqlite::SCHEMA,
                 include_str!("../migrations/metadata/005_passkeys.sql"),
+                registry::QUEUE_REVOCATIONS_SCHEMA,
             ],
             None,
         )?;
@@ -121,6 +126,7 @@ impl Databases {
         Ok(Self {
             _directory: registry::open_directory(Connection::open(&metadata_path)?)
                 .map_err(|_| io::Error::other("initialize device directory"))?,
+            queue_revocations: Connection::open(&metadata_path)?,
             metadata_path,
             _sequencer: SqliteSequencer::new(metadata, MembershipLimits::default())
                 .map_err(|_| io::Error::other("initialize sequencer"))?,
@@ -248,7 +254,10 @@ mod tests {
 
         assert_eq!(pragma_i64(&meta, "application_id"), 0x5356_4D44);
         assert_eq!(pragma_i64(&queue, "application_id"), 0x5356_5155);
-        assert_eq!(pragma_i64(&meta, "user_version"), 5);
+        assert_eq!(
+            pragma_i64(&meta, "user_version"),
+            i64::from(sovra_server::METADATA_SCHEMA_VERSION)
+        );
         assert_eq!(pragma_i64(&queue, "user_version"), 4);
         assert_eq!(journal_mode(&meta), "wal");
         assert_eq!(journal_mode(&queue), "wal");
@@ -279,7 +288,10 @@ mod tests {
         let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
         drop(Databases::open(&meta, &queue).unwrap());
         drop(Databases::open(&meta, &queue).unwrap());
-        assert_eq!(pragma_i64(&meta, "user_version"), 5);
+        assert_eq!(
+            pragma_i64(&meta, "user_version"),
+            i64::from(sovra_server::METADATA_SCHEMA_VERSION)
+        );
         assert_eq!(pragma_i64(&queue, "user_version"), 4);
     }
 
@@ -499,7 +511,10 @@ mod tests {
         drop(meta_v1);
 
         drop(Databases::open(&meta, &queue).unwrap());
-        assert_eq!(pragma_i64(&meta, "user_version"), 5);
+        assert_eq!(
+            pragma_i64(&meta, "user_version"),
+            i64::from(sovra_server::METADATA_SCHEMA_VERSION)
+        );
         assert_eq!(pragma_i64(&queue, "user_version"), 4);
         for (path, count) in [(&meta, 3), (&queue, 0)] {
             let objects: i64 = Connection::open(path)
@@ -536,7 +551,10 @@ mod tests {
         drop(Databases::open(&meta, &queue).unwrap());
 
         let upgraded = Connection::open(&meta).unwrap();
-        assert_eq!(pragma_i64(&meta, "user_version"), 5);
+        assert_eq!(
+            pragma_i64(&meta, "user_version"),
+            i64::from(sovra_server::METADATA_SCHEMA_VERSION)
+        );
         let epoch: i64 = upgraded
             .query_row("SELECT epoch FROM groups", [], |row| row.get(0))
             .unwrap();
@@ -556,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_v3_to_v5_preserves_registry_and_leaves_queue_untouched() {
+    fn metadata_v3_upgrade_preserves_registry_and_leaves_queue_untouched() {
         use sovra_protocol::DeviceId;
         use sovra_sequencer::{Leaf, LeafKind};
 
@@ -583,7 +601,10 @@ mod tests {
 
         let queue_version = pragma_i64(&queue, "user_version");
         drop(Databases::open(&old, &queue).unwrap());
-        assert_eq!(pragma_i64(&old, "user_version"), 5);
+        assert_eq!(
+            pragma_i64(&old, "user_version"),
+            i64::from(sovra_server::METADATA_SCHEMA_VERSION)
+        );
         assert_eq!(pragma_i64(&queue, "user_version"), queue_version);
         let upgraded = Connection::open(&old).unwrap();
         let passkeys: i64 = upgraded
@@ -599,6 +620,139 @@ mod tests {
             )
             .unwrap();
         assert_eq!(registered, 1);
+    }
+
+    #[test]
+    fn metadata_v5_upgrade_preserves_passkeys_and_queue_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("metadata.db");
+        let queue = dir.path().join("queue.db");
+        drop(Databases::open(&dir.path().join("other-metadata.db"), &queue).unwrap());
+        let queue_version = pragma_i64(&queue, "user_version");
+        let old = Connection::open(&meta).unwrap();
+        old.execute_batch(include_str!("../migrations/metadata/001_init.sql"))
+            .unwrap();
+        old.execute_batch(sovra_sequencer_sqlite::SCHEMA).unwrap();
+        old.execute_batch(sovra_sequencer_sqlite::REGISTRY_SCHEMA)
+            .unwrap();
+        old.execute_batch(sovra_directory_sqlite::SCHEMA).unwrap();
+        old.execute_batch(include_str!("../migrations/metadata/005_passkeys.sql"))
+            .unwrap();
+        old.pragma_update(None, "user_version", 5).unwrap();
+        old.execute(
+            "INSERT INTO passkey_account VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![[1_u8; 16], [2_u8; 16], [3_u8], "{}"],
+        )
+        .unwrap();
+        drop(old);
+
+        drop(Databases::open(&meta, &queue).unwrap());
+
+        assert_eq!(pragma_i64(&meta, "user_version"), 6);
+        assert_eq!(pragma_i64(&queue, "user_version"), queue_version);
+        let current = Connection::open(&meta).unwrap();
+        let credential: Vec<u8> = current
+            .query_row(
+                "SELECT credential_id FROM passkey_account WHERE login_id = ?1",
+                [[1_u8; 16]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(credential, [3]);
+        let pending: usize = current
+            .query_row("SELECT count(*) FROM queue_revocations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn a_committed_cleanup_is_safe_to_repeat_after_metadata_ack_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("metadata.db");
+        let queue = dir.path().join("queue.db");
+        let mut db = Databases::open(&meta, &queue).unwrap();
+        let metadata = Connection::open(&meta).unwrap();
+        metadata
+            .execute(
+                "INSERT INTO queue_revocations (device_id) VALUES (?1)",
+                [1_u128.to_be_bytes()],
+            )
+            .unwrap();
+        metadata
+            .execute_batch(
+                "CREATE TRIGGER fail_ack BEFORE DELETE ON queue_revocations
+                 BEGIN SELECT RAISE(ABORT, 'test acknowledgement failure'); END;",
+            )
+            .unwrap();
+
+        db.maintain_queue();
+        let pending = || {
+            metadata
+                .query_row("SELECT count(*) FROM queue_revocations", [], |row| {
+                    row.get::<_, usize>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(pending(), 1);
+        let removed: bool = Connection::open(&queue)
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM queue_deactivated WHERE device_id = ?1)",
+                [1_u128.to_be_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(removed);
+
+        drop(db);
+        metadata.execute_batch("DROP TRIGGER fail_ack").unwrap();
+        Databases::open(&meta, &queue).unwrap().maintain_queue();
+        assert_eq!(pending(), 0);
+    }
+
+    #[test]
+    fn failed_revocations_do_not_block_later_healthy_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("metadata.db");
+        let queue = dir.path().join("queue.db");
+        let mut db = Databases::open(&meta, &queue).unwrap();
+        let metadata = Connection::open(&meta).unwrap();
+        for device in 1_u128..=33 {
+            metadata
+                .execute(
+                    "INSERT INTO queue_revocations (device_id) VALUES (?1)",
+                    [device.to_be_bytes()],
+                )
+                .unwrap();
+        }
+        let queue_db = Connection::open(&queue).unwrap();
+        queue_db
+            .execute_batch(
+                "CREATE TRIGGER fail_first_batch BEFORE INSERT ON queue_deactivated
+             WHEN NEW.device_id < X'00000000000000000000000000000021'
+             BEGIN SELECT RAISE(ABORT, 'test cleanup failure'); END;",
+            )
+            .unwrap();
+
+        db.maintain_queue();
+        db.maintain_queue();
+
+        let removed: bool = queue_db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM queue_deactivated WHERE device_id = ?1)",
+                [33_u128.to_be_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(removed);
+        let pending: usize = metadata
+            .query_row("SELECT count(*) FROM queue_revocations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 32);
     }
 
     #[test]

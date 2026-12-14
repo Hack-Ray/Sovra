@@ -130,9 +130,44 @@ impl Sequencer for SqliteSequencer {
         let group = group.0.to_be_bytes();
         let tx = storage(self.connection.transaction())?;
         read_epoch(&tx, &group)?;
-        let recipients = read_roster(&tx, &group)?.recipients(sender)?;
+        let recipients = read_registered_recipients(&tx, &group, sender)?;
         storage(tx.commit())?;
         Ok(recipients)
+    }
+}
+
+fn read_registered_recipients(
+    connection: &Connection,
+    group: &[u8; 16],
+    sender: DeviceId,
+) -> Result<Vec<DeviceId>, CommitError> {
+    let mut statement = storage(connection.prepare(
+        "SELECT leaf.device_id, registered.device_id IS NOT NULL
+         FROM group_leaves AS leaf
+         LEFT JOIN sequencer_registered_leaves AS registered USING (device_id)
+         WHERE leaf.group_id = ?1 ORDER BY leaf.device_id",
+    ))?;
+    let rows = storage(statement.query_map([group], |row| {
+        let device: [u8; 16] = row.get(0)?;
+        Ok((
+            DeviceId(u128::from_be_bytes(device)),
+            row.get::<_, bool>(1)?,
+        ))
+    }))?;
+    let mut sender_registered = None;
+    let mut recipients = Vec::new();
+    for row in rows {
+        let (device, registered) = storage(row)?;
+        if device == sender {
+            sender_registered = Some(registered);
+        } else if registered {
+            recipients.push(device);
+        }
+    }
+    match sender_registered {
+        Some(true) => Ok(recipients),
+        Some(false) => Err(CommitError::UnregisteredSender),
+        None => Err(CommitError::NotAMember),
     }
 }
 

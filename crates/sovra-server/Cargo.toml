@@ -16,6 +16,7 @@ sha2 = "0.10"
 sovra-directory-sqlite = { path = "../sovra-directory-sqlite" }
 sovra-ports = { path = "../sovra-ports" }
 sovra-protocol = { path = "../sovra-protocol" }
+sovra-queue = { path = "../sovra-queue" }
 sovra-queue-sqlite = { path = "../sovra-queue-sqlite" }
 sovra-sequencer = { path = "../sovra-sequencer" }
 sovra-sequencer-sqlite = { path = "../sovra-sequencer-sqlite" }
@@ -26,7 +27,6 @@ uuid = { version = "1", features = ["serde", "v4"] }
 webauthn-rs = "=0.5.5"
 
 [dev-dependencies]
-sovra-queue = { path = "../sovra-queue" }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 webauthn-authenticator-rs = { version = "=0.5.5", features = ["softpasskey"] }
