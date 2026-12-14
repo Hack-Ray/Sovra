@@ -37,3 +37,18 @@ cargo run -p sovra-server
 ```
 
 以 `curl -i http://127.0.0.1:8080/healthz` 檢查服務是否回傳 HTTP 200。Unix 開發伺服器會在佇列資料庫旁建立 `queue.sqlite3.cold` 存放超量密文。重啟需要保留兩者。佇列資料庫與冷儲存目錄都不納入備份。其他平台會保留超量密文在原佇列，等待冷儲存 adapter。
+
+### 使用 R2 冷儲存
+
+安裝支援 TLS 的 curl 8.3 或更新版本，並用服務的祕密管理機制一起提供以下變數。
+
+| 變數 | 設定 |
+| --- | --- |
+| `SOVRA_R2_ACCOUNT_ID` | Cloudflare 帳戶 ID |
+| `SOVRA_R2_BUCKET` | 專用私有 bucket 名稱 |
+| `SOVRA_R2_ACCESS_KEY_ID`、`SOVRA_R2_SECRET_ACCESS_KEY` | 有該 bucket 讀寫權限的 R2 憑證 |
+| `SOVRA_R2_OBJECT_KEY` | 獨立產生的 32 位元組隨機值，以 64 個十六進位字元表示 |
+
+首次啟用 R2 時指定全新的 `SOVRA_QUEUE_DB`。既有佇列會保留原本的儲存後端。重啟時保留佇列檔及原本的帳戶、bucket 與命名金鑰。R2 存取憑證可以輪替。佇列旁的 `.cold.lock` 是作用中的維護程序鎖，執行期間須保留。
+
+收件完成後，伺服器會把 R2 密文替換成零位元組標記，防止逾時的條件式上傳把密文寫回。標記會保留不透明的物件名稱並占用物件數。bucket 保持私有並停用自動到期，避免刪到待收密文或清除標記。

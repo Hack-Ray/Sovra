@@ -8,6 +8,8 @@ use sovra_queue_sqlite::SqliteQueue;
 use sovra_sequencer::MembershipLimits;
 use sovra_sequencer_sqlite::SqliteSequencer;
 
+use crate::r2::R2Config;
+
 #[cfg(unix)]
 use crate::cold_storage::LocalColdStorage;
 
@@ -35,7 +37,16 @@ impl Databases {
         }
     }
 
-    pub fn open(metadata: &Path, queue: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+    #[cfg(test)]
+    fn open(metadata: &Path, queue: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_with_r2(metadata, queue, None)
+    }
+
+    pub fn open_with_r2(
+        metadata: &Path,
+        queue: &Path,
+        r2: Option<R2Config>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let metadata_path = prepare_file(metadata)?;
         let queue_path = prepare_file(queue)?;
         if same_file::is_same_file(&metadata_path, &queue_path)? {
@@ -52,7 +63,11 @@ impl Databases {
                 sovra_sequencer_sqlite::SCHEMA,
                 sovra_sequencer_sqlite::REGISTRY_SCHEMA,
             ],
+            None,
         )?;
+        let binding = r2
+            .as_ref()
+            .map_or_else(|| "local".into(), R2Config::binding);
         initialize(
             &mut queue,
             0x5356_5155,
@@ -60,20 +75,38 @@ impl Databases {
                 include_str!("../migrations/queue/001_init.sql"),
                 include_str!("../migrations/queue/002_entries.sql"),
                 include_str!("../migrations/queue/003_cold_handoff.sql"),
+                include_str!("../migrations/queue/004_cold_binding.sql"),
             ],
+            Some(&binding),
         )?;
-        #[cfg(unix)]
-        let queue = {
-            let needs_storage: bool = queue.query_row(
-                "SELECT EXISTS(SELECT 1 FROM queue_cold WHERE state != 'pending')",
+        let queue = if let Some(config) = r2 {
+            let namespace = queue.query_row(
+                "SELECT namespace FROM queue_cold_binding WHERE singleton = 1",
                 [],
-                |row| row.get(0),
+                |row| row.get::<_, [u8; 16]>(0),
             )?;
-            let storage = LocalColdStorage::beside_queue(&queue_path, needs_storage)?;
-            SqliteQueue::with_cold_storage(queue, DEFAULT_APPLICATION_QUEUE_QUOTA, storage)?
+            let storage = config.bind(namespace);
+            SqliteQueue::with_external_cold_storage(
+                queue,
+                DEFAULT_APPLICATION_QUEUE_QUOTA,
+                storage,
+            )?
+        } else {
+            #[cfg(unix)]
+            {
+                let needs_storage: bool = queue.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM queue_cold WHERE state != 'pending')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let storage = LocalColdStorage::beside_queue(&queue_path, needs_storage)?;
+                SqliteQueue::with_cold_storage(queue, DEFAULT_APPLICATION_QUEUE_QUOTA, storage)?
+            }
+            #[cfg(not(unix))]
+            {
+                SqliteQueue::from_connection(queue, DEFAULT_APPLICATION_QUEUE_QUOTA)?
+            }
         };
-        #[cfg(not(unix))]
-        let queue = SqliteQueue::from_connection(queue, DEFAULT_APPLICATION_QUEUE_QUOTA)?;
 
         Ok(Self {
             _sequencer: SqliteSequencer::new(metadata, MembershipLimits::default())
@@ -90,7 +123,7 @@ fn prepare_file(path: &Path) -> io::Result<PathBuf> {
         Err(error) => return Err(error),
     };
     if path.file_name().is_some_and(|name| {
-        ["-wal", "-shm", "-journal"]
+        ["-wal", "-shm", "-journal", ".cold.lock"]
             .iter()
             .any(|suffix| name.to_string_lossy().ends_with(suffix))
     }) {
@@ -114,6 +147,7 @@ fn initialize(
     connection: &mut Connection,
     application_id: i32,
     migrations: &[&str],
+    cold_binding: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id = tx.pragma_query_value(None, "application_id", |row| row.get::<_, i32>(0))?;
@@ -133,6 +167,25 @@ fn initialize(
     for (index, migration) in migrations.iter().enumerate().skip(version as usize) {
         tx.execute_batch(migration)?;
         tx.pragma_update(None, "user_version", (index + 1) as i32)?;
+    }
+    if let Some(binding) = cold_binding {
+        if version < 4 {
+            if version != 0 && binding != "local" {
+                return Err(io::Error::other("existing queue uses local cold storage").into());
+            }
+            tx.execute(
+                "INSERT INTO queue_cold_binding (singleton, scope) VALUES (1, ?1)",
+                [binding],
+            )?;
+        }
+        let matches: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_cold_binding WHERE singleton = 1 AND scope = ?1)",
+            [binding],
+            |row| row.get(0),
+        )?;
+        if !matches {
+            return Err(io::Error::other("queue cold storage does not match its binding").into());
+        }
     }
     tx.commit()?;
 
@@ -183,7 +236,7 @@ mod tests {
         assert_eq!(pragma_i64(&meta, "application_id"), 0x5356_4D44);
         assert_eq!(pragma_i64(&queue, "application_id"), 0x5356_5155);
         assert_eq!(pragma_i64(&meta, "user_version"), 3);
-        assert_eq!(pragma_i64(&queue, "user_version"), 3);
+        assert_eq!(pragma_i64(&queue, "user_version"), 4);
         assert_eq!(journal_mode(&meta), "wal");
         assert_eq!(journal_mode(&queue), "wal");
     }
@@ -214,7 +267,78 @@ mod tests {
         drop(Databases::open(&meta, &queue).unwrap());
         drop(Databases::open(&meta, &queue).unwrap());
         assert_eq!(pragma_i64(&meta, "user_version"), 3);
+        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+    }
+
+    #[test]
+    fn queue_keeps_its_cloud_binding_across_restarts_and_credential_rotation() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        let cloud = |bucket, credential| {
+            R2Config::new(
+                "abcdef0123456789abcdef0123456789",
+                bucket,
+                credential,
+                "fixture_secret",
+                &"ab".repeat(32),
+            )
+            .unwrap()
+        };
+        let reopen = |bucket, credential| {
+            Databases::open_with_r2(&meta, &queue, Some(cloud(bucket, credential)))
+        };
+        let read_namespace = |queue: &Path| {
+            Connection::open(queue)
+                .unwrap()
+                .query_row("SELECT namespace FROM queue_cold_binding", [], |row| {
+                    row.get::<_, [u8; 16]>(0)
+                })
+                .unwrap()
+        };
+
+        drop(reopen("fixture-bucket", "fixture_one").unwrap());
+        let first = read_namespace(&queue);
+        drop(reopen("fixture-bucket", "fixture_rotated").unwrap());
+        assert_eq!(read_namespace(&queue), first);
+        assert!(reopen("wrong-bucket", "fixture_one").is_err());
+        assert!(Databases::open(&meta, &queue).is_err());
+
+        let next = dir.join("fresh-queue.db");
+        drop(
+            Databases::open_with_r2(&meta, &next, Some(cloud("fixture-bucket", "fixture_one")))
+                .unwrap(),
+        );
+        assert_ne!(read_namespace(&next), first);
+    }
+
+    #[test]
+    fn local_queue_cannot_switch_to_r2_in_place() {
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        let legacy = Connection::open(&queue).unwrap();
+        legacy
+            .execute_batch(concat!(
+                include_str!("../migrations/queue/001_init.sql"),
+                include_str!("../migrations/queue/002_entries.sql"),
+                include_str!("../migrations/queue/003_cold_handoff.sql"),
+            ))
+            .unwrap();
+        drop(legacy);
+        let cloud = || {
+            R2Config::new(
+                "abcdef0123456789abcdef0123456789",
+                "fixture-bucket",
+                "fixture_access",
+                "fixture_secret",
+                &"ab".repeat(32),
+            )
+            .unwrap()
+        };
+        assert!(Databases::open_with_r2(&meta, &queue, Some(cloud())).is_err());
         assert_eq!(pragma_i64(&queue, "user_version"), 3);
+        drop(Databases::open(&meta, &queue).unwrap());
+        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert!(Databases::open_with_r2(&meta, &queue, Some(cloud())).is_err());
     }
 
     #[cfg(unix)]
@@ -326,7 +450,7 @@ mod tests {
         drop(Databases::open(&meta, &queue).unwrap());
 
         let current = Connection::open(&queue).unwrap();
-        assert_eq!(pragma_i64(&queue, "user_version"), 3);
+        assert_eq!(pragma_i64(&queue, "user_version"), 4);
         let pending: (i64, String, bool) = current.query_row(
             "SELECT kind, hex(epoch), completed_at IS NULL FROM queue_message_ids WHERE seq = 1",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -363,7 +487,7 @@ mod tests {
 
         drop(Databases::open(&meta, &queue).unwrap());
         assert_eq!(pragma_i64(&meta, "user_version"), 3);
-        assert_eq!(pragma_i64(&queue, "user_version"), 3);
+        assert_eq!(pragma_i64(&queue, "user_version"), 4);
         for (path, count) in [(&meta, 3), (&queue, 0)] {
             let objects: i64 = Connection::open(path)
                 .unwrap()

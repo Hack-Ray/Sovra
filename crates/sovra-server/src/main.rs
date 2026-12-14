@@ -1,17 +1,20 @@
 #[cfg(unix)]
 mod cold_storage;
 mod database;
+mod r2;
 
 use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
 
 use axum::{http::StatusCode, routing::get, Router};
 use database::Databases;
+use r2::R2Config;
 use tokio::net::TcpListener;
 
 struct Config {
     listen: SocketAddr,
     metadata_db: PathBuf,
     queue_db: PathBuf,
+    cold_storage: Option<R2Config>,
 }
 
 impl Config {
@@ -24,6 +27,7 @@ impl Config {
             listen,
             metadata_db: db_path("SOVRA_METADATA_DB")?,
             queue_db: db_path("SOVRA_QUEUE_DB")?,
+            cold_storage: R2Config::from_env()?,
         })
     }
 }
@@ -53,7 +57,8 @@ async fn run() -> Result<(), &'static str> {
         .await
         .map_err(|_| "bind listener")?;
     let mut databases =
-        Databases::open(&config.metadata_db, &config.queue_db).map_err(|_| "initialize SQLite")?;
+        Databases::open_with_r2(&config.metadata_db, &config.queue_db, config.cold_storage)
+            .map_err(|_| "initialize SQLite and cold storage")?;
 
     let router = Router::new().route("/healthz", get(|| async { StatusCode::OK }));
     tracing::info!("server ready");
@@ -62,16 +67,21 @@ async fn run() -> Result<(), &'static str> {
             .await
             .map_err(|_| "serve HTTP")
     };
-    let maintenance = async {
+    let maintenance = async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            tokio::task::block_in_place(|| databases.maintain_queue());
+            databases = tokio::task::spawn_blocking(move || {
+                databases.maintain_queue();
+                databases
+            })
+            .await
+            .map_err(|_| "queue maintenance task")?;
         }
     };
     tokio::select! {
         result = serve => result,
-        () = maintenance => Ok(()),
+        result = maintenance => result,
     }
 }

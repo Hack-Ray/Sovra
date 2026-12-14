@@ -6,4 +6,5 @@
 *.sqlite3-wal
 *.sqlite3-shm
 *.cold/
+*.cold.lock
 .env
