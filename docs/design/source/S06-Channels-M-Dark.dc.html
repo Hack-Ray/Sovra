@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>群組頻道與討論串列表・Mobile（深色）</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+TC:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+:root{--bg:#FFFFFF;--surface:#FFFFFF;--subtle:#F8FAFC;--muted:#F1F5F9;--border:#E2E8F0;--border-strong:#CBD5E1;--fg:#0F172A;--fg-2:#1E293B;--fg-muted:#475569;--on-dark-muted:#CBD5E1;--primary:#2563EB;--primary-strong:#1D4ED8;--primary-soft:#EFF6FF;--primary-border:#BFDBFE;--on-primary:#FFFFFF;--ring:#2563EB;--online:#059669;--persona-private:#475569;--qr-bg:#FFFFFF;--qr-fg:#0F172A;--notif-bg:#0F172A;--notif-border:#0F172A;--notif-fg:#FFFFFF;--notif-muted:#CBD5E1;--notif-chip:#1E293B}
+:root{--success-bg:#ECFDF5;--success-fg:#047857;--warn-bg:#FFFBEB;--warn-border:#FDE68A;--warn-fg:#92400E;--danger:#DC2626;--danger-bg:#FEF2F2;--danger-border:#FECACA;--danger-fg:#B91C1C;--violet-bg:#F5F3FF;--violet-fg:#6D28D9}
+:root{--av-blue-bg:#DBEAFE;--av-blue-fg:#1E40AF;--av-indigo-bg:#E0E7FF;--av-indigo-fg:#3730A3;--av-amber-bg:#FEF3C7;--av-amber-fg:#92400E;--av-violet-bg:#EDE9FE;--av-violet-fg:#5B21B6;--av-emerald-bg:#D1FAE5;--av-emerald-fg:#065F46;--av-slate-bg:#E2E8F0;--av-slate-fg:#334155;--av-rose-bg:#FCE7F3;--av-rose-fg:#9D174D}
+.dk{color-scheme:dark;--bg:#0F172A;--surface:#141E33;--subtle:#0B1120;--muted:#1E293B;--border:#263247;--border-strong:#3A4A63;--fg:#E2E8F0;--fg-2:#CBD5E1;--fg-muted:#94A3B8;--on-dark-muted:#334155;--primary:#60A5FA;--primary-strong:#93C5FD;--primary-soft:#172554;--primary-border:#1E3A8A;--on-primary:#0B1120;--ring:#93C5FD;--online:#34D399;--persona-private:#94A3B8;--qr-bg:#FFFFFF;--qr-fg:#0F172A;--notif-bg:#263247;--notif-border:#3A4A63;--notif-fg:#F1F5F9;--notif-muted:#CBD5E1;--notif-chip:#334155}
+.dk{--success-bg:#052E1F;--success-fg:#6EE7B7;--warn-bg:#2D1F06;--warn-border:#5B4210;--warn-fg:#FCD34D;--danger:#F87171;--danger-bg:#3A1414;--danger-border:#7F1D1D;--danger-fg:#FCA5A5;--violet-bg:#2A1F4D;--violet-fg:#C4B5FD}
+.dk{--av-blue-bg:#1E3A8A;--av-blue-fg:#BFDBFE;--av-indigo-bg:#312E81;--av-indigo-fg:#C7D2FE;--av-amber-bg:#78350F;--av-amber-fg:#FDE68A;--av-violet-bg:#4C1D95;--av-violet-fg:#DDD6FE;--av-emerald-bg:#064E3B;--av-emerald-fg:#A7F3D0;--av-slate-bg:#334155;--av-slate-fg:#E2E8F0;--av-rose-bg:#831843;--av-rose-fg:#FBCFE8}
+body{margin:0;background:var(--bg)}
+input,textarea{background:var(--surface);color:var(--fg)}
+a{color:var(--primary-strong);text-underline-offset:2px}a:hover{color:var(--primary)}
+:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+h1,h2,h3{margin:0;font-weight:600;letter-spacing:-.01em}p{margin:0}
+.b{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;line-height:16px;padding:3px 8px;border-radius:6px;white-space:nowrap}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 16px;border-radius:8px;font:inherit;font-size:15px;font-weight:500;cursor:pointer;border:1px solid var(--border-strong);background:var(--surface);color:var(--fg);text-decoration:none;box-sizing:border-box;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
+.btn:hover{color:var(--fg);background:var(--subtle)}.btn:disabled{cursor:not-allowed}
+.pri,.pri:hover{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}.pri:hover{background:var(--primary-strong)}
+.chip{font:inherit;font-size:13px;font-weight:500;min-height:32px;padding:0 12px;border-radius:8px;cursor:pointer;border:1px solid var(--border);background:var(--surface);color:var(--fg-muted);transition:background-color .15s ease}
+.row{display:flex;gap:12px;align-items:center;padding:10px 12px;border-radius:8px;text-decoration:none;color:var(--fg);transition:background-color .15s ease}.row:hover{color:var(--fg);background:var(--subtle)}
+.mono{font-family:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.cap{font-size:13px;color:var(--fg-muted)}
+input:focus,textarea:focus{outline:none;border-color:var(--primary)!important;box-shadow:0 0 0 3px var(--primary-border)}
+.sw{position:relative;display:inline-block;width:44px;height:24px;flex:0 0 44px}
+.sw input{position:absolute;inset:-10px 0;margin:0;opacity:0;cursor:pointer}
+.sw i{position:absolute;inset:0;border-radius:999px;background:var(--border-strong);pointer-events:none;transition:background-color .15s ease}
+.sw i:after{content:'';position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--surface);transition:transform .15s ease}
+.sw input:checked+i{background:var(--primary)}.sw input:checked+i:after{transform:translateX(20px)}
+.sw input:focus-visible+i{outline:2px solid var(--ring);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</helmet>
+<div class="dk" style="width:390px;height:844px;overflow:hidden;position:relative;display:flex;flex-direction:column;box-sizing:border-box;font-family:Inter,'Noto Sans TC','Noto Sans CJK TC',system-ui,sans-serif;font-size:16px;line-height:1.5;color:var(--fg);background:var(--subtle)">
+<header style="background:var(--surface);padding:8px 12px 12px;display:flex;flex-direction:column;gap:10px;border-bottom:1px solid var(--border)">
+<div style="display:flex;align-items:center;gap:8px">
+<a href="S04-ChatList-M-Dark.dc.html" aria-label="返回" style="color:var(--fg);width:44px;height:44px;display:flex;align-items:center;justify-content:center"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></a>
+<div style="flex:1"><h1 style="font-size:17px">Sovra 開發組</h1><p class="cap" style="font-size:11px"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg> MLS 加密・18 人・外部 agent 關閉</p></div>
+<a href="S11-GroupSettings-M-Dark.dc.html" aria-label="群組設定" style="color:var(--fg);width:44px;height:44px;display:flex;align-items:center;justify-content:center"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg></a>
+</div>
+<nav aria-label="頻道" style="display:flex;gap:6px;overflow:hidden">
+<a href="#" style="padding:6px 12px;border-radius:999px;border:1px solid var(--border-strong);color:var(--fg);text-decoration:none;font-size:13px;white-space:nowrap"># 一般</a>
+<a href="#" aria-current="page" style="padding:6px 12px;border-radius:999px;background:var(--primary);color:var(--on-primary);text-decoration:none;font-size:13px;white-space:nowrap"># 部署 3</a>
+<a href="#" style="padding:6px 12px;border-radius:999px;border:1px solid var(--border-strong);color:var(--fg);text-decoration:none;font-size:13px;white-space:nowrap"># 設計</a>
+<a href="#" style="padding:6px 12px;border-radius:999px;border:1px solid var(--border-strong);color:var(--fg);text-decoration:none;font-size:13px;white-space:nowrap"># 客服回報</a>
+</nav>
+</header>
+<ul style="list-style:none;margin:0;padding:12px;display:flex;flex-direction:column;gap:8px;flex:1;overflow:hidden">
+<li><a href="S07-Thread-M-Dark.dc.html" style="display:flex;flex-direction:column;gap:6px;padding:12px;background:var(--surface);border:1.5px solid var(--primary);border-radius:12px;text-decoration:none;color:var(--fg)">
+<b>正式環境部署改用藍綠切換</b>
+<div style="display:flex;gap:6px;flex-wrap:wrap"><span class="b" style="background:var(--primary-soft);color:var(--primary-strong);font-size:12px"><span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:var(--primary-strong)"></span>執行中</span><span class="b" style="background:var(--warn-bg);color:var(--warn-fg)"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v6H4V6h6"/></svg> 明文已離開裝置</span></div>
+<p class="cap">23 則・林語的 Claude Code 在讀・2 分鐘前</p></a></li>
+<li><a href="S07-Thread-M-Dark.dc.html" style="display:flex;flex-direction:column;gap:6px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:12px;text-decoration:none;color:var(--fg)">
+<b>CI 跑太久，要不要拆 job？</b><div><span class="b" style="background:var(--warn-bg);color:var(--warn-fg);font-size:12px"><span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:var(--warn-fg)"></span>等人回答</span></div><p class="cap">等 陳嘉 回答・18 分鐘前</p></a></li>
+<li><a href="S10-Approval-M-Dark.dc.html" style="display:flex;flex-direction:column;gap:6px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:12px;text-decoration:none;color:var(--fg)">
+<b>v2.3 合併到 main 並部署</b><div><span class="b" style="background:var(--violet-bg);color:var(--violet-fg);font-size:12px"><span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:var(--violet-fg)"></span>等人核准</span></div><p class="cap">PR #212・等 林語、王小安 核准</p></a></li>
+<li><a href="S07-Thread-M-Dark.dc.html" style="display:flex;flex-direction:column;gap:6px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:12px;text-decoration:none;color:var(--fg)">
+<b>R2 暫存清理排程</b><div><span class="b" style="background:var(--danger-bg);color:var(--danger-fg);font-size:12px"><span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:var(--danger-fg)"></span>失敗</span></div><p class="cap">build-01 租約到期未續，已退回待認領</p></a></li>
+<li><a href="S07-Thread-M-Dark.dc.html" style="display:flex;gap:8px;align-items:center;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:12px;text-decoration:none;color:var(--fg)">
+<b style="flex:1">中繼資料 DB 備份保留 5 天</b><span class="b" style="background:var(--success-bg);color:var(--success-fg);font-size:12px"><span aria-hidden="true" style="width:6px;height:6px;border-radius:50%;background:var(--success-fg)"></span>完成</span></a></li>
+</ul>
+<a href="#" class="btn pri" style="position:absolute;right:16px;bottom:80px;min-height:52px;border-radius:26px;box-shadow:0 4px 12px rgba(0,0,0,.18)"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg> 新討論串</a>
+<nav aria-label="主選單" style="margin-top:auto;height:64px;flex:0 0 64px;border-top:1px solid var(--border);background:var(--surface);display:grid;grid-template-columns:repeat(4, minmax(0, 1fr))"><a href="S04-ChatList-M-Dark.dc.html" aria-current="page" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:600;text-decoration:none;color:var(--primary-strong)"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>聊天</a><a href="S09-Tasks-M-Dark.dc.html" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:400;text-decoration:none;color:var(--fg-muted)"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 12l3 3 5-6"/></svg>任務</a><a href="S12-Agents-M-Dark.dc.html" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:400;text-decoration:none;color:var(--fg-muted)"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="8" width="14" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01"/></svg>Agent</a><a href="S14-Notify-M-Dark.dc.html" style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:12px;font-weight:400;text-decoration:none;color:var(--fg-muted)"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg>設定</a></nav>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>

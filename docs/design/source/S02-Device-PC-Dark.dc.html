@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>新裝置核准與加密備份・PC（深色）</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+TC:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+:root{--bg:#FFFFFF;--surface:#FFFFFF;--subtle:#F8FAFC;--muted:#F1F5F9;--border:#E2E8F0;--border-strong:#CBD5E1;--fg:#0F172A;--fg-2:#1E293B;--fg-muted:#475569;--on-dark-muted:#CBD5E1;--primary:#2563EB;--primary-strong:#1D4ED8;--primary-soft:#EFF6FF;--primary-border:#BFDBFE;--on-primary:#FFFFFF;--ring:#2563EB;--online:#059669;--persona-private:#475569;--qr-bg:#FFFFFF;--qr-fg:#0F172A;--notif-bg:#0F172A;--notif-border:#0F172A;--notif-fg:#FFFFFF;--notif-muted:#CBD5E1;--notif-chip:#1E293B}
+:root{--success-bg:#ECFDF5;--success-fg:#047857;--warn-bg:#FFFBEB;--warn-border:#FDE68A;--warn-fg:#92400E;--danger:#DC2626;--danger-bg:#FEF2F2;--danger-border:#FECACA;--danger-fg:#B91C1C;--violet-bg:#F5F3FF;--violet-fg:#6D28D9}
+:root{--av-blue-bg:#DBEAFE;--av-blue-fg:#1E40AF;--av-indigo-bg:#E0E7FF;--av-indigo-fg:#3730A3;--av-amber-bg:#FEF3C7;--av-amber-fg:#92400E;--av-violet-bg:#EDE9FE;--av-violet-fg:#5B21B6;--av-emerald-bg:#D1FAE5;--av-emerald-fg:#065F46;--av-slate-bg:#E2E8F0;--av-slate-fg:#334155;--av-rose-bg:#FCE7F3;--av-rose-fg:#9D174D}
+.dk{color-scheme:dark;--bg:#0F172A;--surface:#141E33;--subtle:#0B1120;--muted:#1E293B;--border:#263247;--border-strong:#3A4A63;--fg:#E2E8F0;--fg-2:#CBD5E1;--fg-muted:#94A3B8;--on-dark-muted:#334155;--primary:#60A5FA;--primary-strong:#93C5FD;--primary-soft:#172554;--primary-border:#1E3A8A;--on-primary:#0B1120;--ring:#93C5FD;--online:#34D399;--persona-private:#94A3B8;--qr-bg:#FFFFFF;--qr-fg:#0F172A;--notif-bg:#263247;--notif-border:#3A4A63;--notif-fg:#F1F5F9;--notif-muted:#CBD5E1;--notif-chip:#334155}
+.dk{--success-bg:#052E1F;--success-fg:#6EE7B7;--warn-bg:#2D1F06;--warn-border:#5B4210;--warn-fg:#FCD34D;--danger:#F87171;--danger-bg:#3A1414;--danger-border:#7F1D1D;--danger-fg:#FCA5A5;--violet-bg:#2A1F4D;--violet-fg:#C4B5FD}
+.dk{--av-blue-bg:#1E3A8A;--av-blue-fg:#BFDBFE;--av-indigo-bg:#312E81;--av-indigo-fg:#C7D2FE;--av-amber-bg:#78350F;--av-amber-fg:#FDE68A;--av-violet-bg:#4C1D95;--av-violet-fg:#DDD6FE;--av-emerald-bg:#064E3B;--av-emerald-fg:#A7F3D0;--av-slate-bg:#334155;--av-slate-fg:#E2E8F0;--av-rose-bg:#831843;--av-rose-fg:#FBCFE8}
+body{margin:0;background:var(--bg)}
+input,textarea{background:var(--surface);color:var(--fg)}
+a{color:var(--primary-strong);text-underline-offset:2px}a:hover{color:var(--primary)}
+:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+h1,h2,h3{margin:0;font-weight:600;letter-spacing:-.01em}p{margin:0}
+.b{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500;line-height:16px;padding:3px 8px;border-radius:6px;white-space:nowrap}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 16px;border-radius:8px;font:inherit;font-size:15px;font-weight:500;cursor:pointer;border:1px solid var(--border-strong);background:var(--surface);color:var(--fg);text-decoration:none;box-sizing:border-box;transition:background-color .15s ease,border-color .15s ease,color .15s ease}
+.btn:hover{color:var(--fg);background:var(--subtle)}.btn:disabled{cursor:not-allowed}
+.pri,.pri:hover{background:var(--primary);border-color:var(--primary);color:var(--on-primary)}.pri:hover{background:var(--primary-strong)}
+.chip{font:inherit;font-size:13px;font-weight:500;min-height:32px;padding:0 12px;border-radius:8px;cursor:pointer;border:1px solid var(--border);background:var(--surface);color:var(--fg-muted);transition:background-color .15s ease}
+.row{display:flex;gap:12px;align-items:center;padding:10px 12px;border-radius:8px;text-decoration:none;color:var(--fg);transition:background-color .15s ease}.row:hover{color:var(--fg);background:var(--subtle)}
+.mono{font-family:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.cap{font-size:13px;color:var(--fg-muted)}
+input:focus,textarea:focus{outline:none;border-color:var(--primary)!important;box-shadow:0 0 0 3px var(--primary-border)}
+.sw{position:relative;display:inline-block;width:44px;height:24px;flex:0 0 44px}
+.sw input{position:absolute;inset:-10px 0;margin:0;opacity:0;cursor:pointer}
+.sw i{position:absolute;inset:0;border-radius:999px;background:var(--border-strong);pointer-events:none;transition:background-color .15s ease}
+.sw i:after{content:'';position:absolute;top:2px;left:2px;width:20px;height:20px;border-radius:50%;background:var(--surface);transition:transform .15s ease}
+.sw input:checked+i{background:var(--primary)}.sw input:checked+i:after{transform:translateX(20px)}
+.sw input:focus-visible+i{outline:2px solid var(--ring);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</helmet>
+<div class="dk" style="min-height:1000px;display:flex;flex-wrap:wrap;font-family:Inter,'Noto Sans TC','Noto Sans CJK TC',system-ui,sans-serif;font-size:16px;line-height:1.5;color:var(--fg);background:var(--subtle)">
+<div style="flex:1 1 100%;display:flex;flex-direction:column">
+<header style="display:flex;align-items:center;gap:12px;padding:18px 40px;background:var(--surface);color:var(--fg);border-bottom:1px solid var(--border);flex-wrap:wrap">
+<svg width="28" height="28" viewBox="0 0 28 28" fill="none" stroke="var(--primary)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3.5l9 3.6v6.2c0 5.4-3.8 9.6-9 11.2-5.2-1.6-9-5.8-9-11.2V7.1z"/><path d="M17.4 10.6c-.7-1-2-1.6-3.4-1.6-1.9 0-3.3 1-3.3 2.5 0 3.4 6.7 2 6.7 5.3 0 1.5-1.5 2.6-3.4 2.6-1.5 0-2.8-.6-3.5-1.6"/></svg><span style="font-size:20px;font-weight:700">Sovra</span>
+<span style="flex:1"></span><span style="font-size:13px;color:var(--on-dark-muted)">步驟 3／3・裝置與備份</span>
+</header>
+<main style="width:100%;max-width:1280px;margin:0 auto;padding:36px 40px;box-sizing:border-box;display:flex;flex-wrap:wrap;gap:24px;align-items:flex-start">
+
+<section aria-labelledby="d1" style="flex:1 1 520px;display:flex;flex-direction:column;gap:16px">
+<h1 id="d1" style="font-size:24px">新增這台裝置</h1>
+<p style="color:var(--fg-muted)">每台裝置有自己的金鑰。新裝置必須由你已登入的裝置簽署核准，伺服器無法自行替你加裝置。</p>
+<div style="display:flex;flex-wrap:wrap;gap:16px">
+<div style="flex:1 1 220px;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px;align-items:center;text-align:center">
+<span class="b" style="background:var(--muted);color:var(--fg-muted)">這台新裝置</span>
+<div role="img" aria-label="配對 QR code" style="width:168px;height:168px;border-radius:12px;background:var(--qr-bg);border:1px solid var(--border);display:grid;grid-template-columns:repeat(7, minmax(0, 1fr));gap:3px;padding:12px;box-sizing:border-box">
+<span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span>
+<span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span>
+<span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span>
+<span></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span></span>
+<span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span>
+<span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span>
+<span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span><span></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span><span style="background:var(--qr-fg)"></span>
+</div>
+<p style="font-size:13px">用已登入的裝置掃描，或輸入配對碼</p>
+<p class="mono" style="font-size:22px;letter-spacing:.12em">482 913</p>
+<p class="cap">Chrome・macOS・等待核准中</p>
+</div>
+<div style="flex:1 1 240px;background:var(--surface);border:1.5px solid var(--primary);border-radius:12px;padding:20px;display:flex;flex-direction:column;gap:12px">
+<span class="b" style="align-self:flex-start;background:var(--success-bg);color:var(--success-fg)">在你的手機上顯示</span>
+<h2 style="font-size:17px">要核准新裝置嗎？</h2>
+<dl style="margin:0;display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:13px">
+<dt class="cap">裝置</dt><dd style="margin:0">Chrome・macOS</dd>
+<dt class="cap">配對碼</dt><dd style="margin:0" class="mono">482 913</dd>
+<dt class="cap">要加入的角色</dt><dd style="margin:0">工作・林語、私人・小語</dd>
+</dl>
+<p style="font-size:13px;background:var(--warn-bg);color:var(--warn-fg);border-radius:8px;padding:10px 12px">核准後，你所在群組的成員都會看到「林語新增了一台裝置」。如果不是你本人操作，請拒絕。</p>
+<div style="display:flex;gap:10px;margin-top:auto"><button class="btn" style="flex:1">拒絕</button><button class="btn pri" style="flex:1.4">核准並簽署</button></div>
+</div>
+</div>
+<p class="cap" style="font-size:13px">手邊沒有其他裝置？<a href="#restore">用復原碼還原</a></p>
+</section>
+
+<section aria-labelledby="d2" style="flex:1 1 520px;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:28px;display:flex;flex-direction:column;gap:16px">
+<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+<h2 id="d2" style="font-size:22px;flex:1">加密備份</h2><span class="b" style="background:var(--primary);color:var(--on-primary)">預設開啟</span>
+</div>
+<p style="color:var(--fg-muted)">瀏覽器可能清掉本機資料。備份在你的裝置上加密，依聊天室與時間分段，只寫入新增的部分；平台看不到也拿不到金鑰。</p>
+<div id="restore" style="border:1px dashed var(--border-strong);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:10px">
+<p style="font-weight:700">你的復原碼</p>
+<p class="mono" style="font-size:18px;line-height:1.7;letter-spacing:.06em">K7QF-29MX-H4TR-8WNA<br>P3ZE-61CV-JD5U-X0LB</p>
+<p style="font-size:13px;color:var(--danger);display:flex;gap:6px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--danger)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/></svg> 復原碼遺失就無法還原備份，平台也無法幫你找回。</p>
+<div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn">複製</button><button class="btn">下載成檔案</button><label style="display:flex;align-items:center;gap:8px;font-size:13px"><input type="checkbox" style="width:18px;height:18px;accent-color:var(--primary)"> 我已抄在安全的地方</label></div>
+</div>
+<fieldset style="border:0;margin:0;padding:0;display:flex;flex-direction:column;gap:10px">
+<legend style="font-weight:700;margin-bottom:8px">備份存放位置</legend>
+<label style="display:flex;gap:12px;align-items:center;padding:12px 14px;border:1.5px solid var(--primary);border-radius:12px;background:var(--primary-soft)"><input type="radio" name="loc" checked style="width:18px;height:18px;accent-color:var(--primary)"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span style="flex:1"><b>這台電腦的資料夾</b><br><span class="cap">每天自動寫入新增段落</span></span></label>
+<label style="display:flex;gap:12px;align-items:center;padding:12px 14px;border:1px solid var(--border-strong);border-radius:12px"><input type="radio" name="loc" style="width:18px;height:18px;accent-color:var(--primary)"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18h10a4 4 0 0 0 0-8 6 6 0 0 0-11.5 1.5A3.3 3.3 0 0 0 7 18z"/></svg><span style="flex:1"><b>我自己的 Google Drive</b><br><span class="cap">只存密文，金鑰不離開你的裝置</span></span></label>
+<p class="cap">iCloud 沒有網頁 API，網頁版暫不支援。</p>
+</fieldset>
+<div style="background:var(--muted);border-radius:12px;padding:12px 14px;font-size:13px;display:flex;flex-direction:column;gap:4px">
+<p style="font-weight:700">每個角色各自一把備份金鑰</p>
+<p>工作・林語 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg> 已建立　私人・小語 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg> 已建立</p>
+</div>
+<div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap"><button class="btn">稍後提醒我</button><a href="S04-ChatList-PC-Dark.dc.html" class="btn pri">開始備份並進入聊天</a></div>
+</section>
+</main>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1000}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
