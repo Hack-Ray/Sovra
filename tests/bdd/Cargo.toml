@@ -12,6 +12,7 @@ sovra-ports = { path = "../../crates/sovra-ports" }
 cucumber = "0.22"
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
 sovra-directory = { path = "../../crates/sovra-directory" }
+sovra-directory-sqlite = { path = "../../crates/sovra-directory-sqlite" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 sovra-queue = { path = "../../crates/sovra-queue" }
 sovra-queue-sqlite = { path = "../../crates/sovra-queue-sqlite" }

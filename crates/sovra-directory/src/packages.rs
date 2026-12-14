@@ -61,6 +61,14 @@ pub(super) struct Packages {
 }
 
 impl Packages {
+    pub(super) fn restore_spent(&mut self, id: u128) -> Result<(), DirectoryError> {
+        if self.contains(id) {
+            return Err(DirectoryError);
+        }
+        self.spent.insert(id);
+        Ok(())
+    }
+
     fn contains(&self, id: u128) -> bool {
         self.spent.contains(&id)
             || self.regular.contains_key(&id)

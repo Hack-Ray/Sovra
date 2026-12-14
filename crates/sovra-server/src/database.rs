@@ -4,6 +4,7 @@ use std::{
 };
 
 use rusqlite::{Connection, TransactionBehavior};
+use sovra_directory_sqlite::SqliteDirectory;
 use sovra_queue_sqlite::SqliteQueue;
 use sovra_sequencer::MembershipLimits;
 use sovra_sequencer_sqlite::SqliteSequencer;
@@ -16,6 +17,7 @@ use crate::cold_storage::LocalColdStorage;
 const DEFAULT_APPLICATION_QUEUE_QUOTA: u32 = 1_000;
 
 pub struct Databases {
+    _directory: SqliteDirectory,
     _sequencer: SqliteSequencer,
     queue: SqliteQueue,
 }
@@ -53,7 +55,7 @@ impl Databases {
             return Err(io::Error::other("metadata and queue refer to one file").into());
         }
 
-        let mut metadata = Connection::open(metadata_path)?;
+        let mut metadata = Connection::open(&metadata_path)?;
         let mut queue = Connection::open(&queue_path)?;
         initialize(
             &mut metadata,
@@ -62,6 +64,7 @@ impl Databases {
                 include_str!("../migrations/metadata/001_init.sql"),
                 sovra_sequencer_sqlite::SCHEMA,
                 sovra_sequencer_sqlite::REGISTRY_SCHEMA,
+                sovra_directory_sqlite::SCHEMA,
             ],
             None,
         )?;
@@ -109,6 +112,8 @@ impl Databases {
         };
 
         Ok(Self {
+            _directory: SqliteDirectory::new(Connection::open(metadata_path)?)
+                .map_err(|_| io::Error::other("initialize device directory"))?,
             _sequencer: SqliteSequencer::new(metadata, MembershipLimits::default())
                 .map_err(|_| io::Error::other("initialize sequencer"))?,
             queue,
@@ -235,7 +240,7 @@ mod tests {
 
         assert_eq!(pragma_i64(&meta, "application_id"), 0x5356_4D44);
         assert_eq!(pragma_i64(&queue, "application_id"), 0x5356_5155);
-        assert_eq!(pragma_i64(&meta, "user_version"), 3);
+        assert_eq!(pragma_i64(&meta, "user_version"), 4);
         assert_eq!(pragma_i64(&queue, "user_version"), 4);
         assert_eq!(journal_mode(&meta), "wal");
         assert_eq!(journal_mode(&queue), "wal");
@@ -266,7 +271,7 @@ mod tests {
         let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
         drop(Databases::open(&meta, &queue).unwrap());
         drop(Databases::open(&meta, &queue).unwrap());
-        assert_eq!(pragma_i64(&meta, "user_version"), 3);
+        assert_eq!(pragma_i64(&meta, "user_version"), 4);
         assert_eq!(pragma_i64(&queue, "user_version"), 4);
     }
 
@@ -486,7 +491,7 @@ mod tests {
         drop(meta_v1);
 
         drop(Databases::open(&meta, &queue).unwrap());
-        assert_eq!(pragma_i64(&meta, "user_version"), 3);
+        assert_eq!(pragma_i64(&meta, "user_version"), 4);
         assert_eq!(pragma_i64(&queue, "user_version"), 4);
         for (path, count) in [(&meta, 3), (&queue, 0)] {
             let objects: i64 = Connection::open(path)
@@ -523,7 +528,7 @@ mod tests {
         drop(Databases::open(&meta, &queue).unwrap());
 
         let upgraded = Connection::open(&meta).unwrap();
-        assert_eq!(pragma_i64(&meta, "user_version"), 3);
+        assert_eq!(pragma_i64(&meta, "user_version"), 4);
         let epoch: i64 = upgraded
             .query_row("SELECT epoch FROM groups", [], |row| row.get(0))
             .unwrap();
@@ -540,6 +545,48 @@ mod tests {
             )
             .unwrap();
         assert_eq!(registered, 0);
+    }
+
+    #[test]
+    fn metadata_v3_upgrade_preserves_existing_registry_and_leaves_queue_untouched() {
+        use sovra_protocol::DeviceId;
+        use sovra_sequencer::{Leaf, LeafKind};
+
+        let dir = temp_dir();
+        let (meta, queue) = (dir.join("metadata.db"), dir.join("queue.db"));
+        drop(Databases::open(&meta, &queue).unwrap());
+        let old = dir.join("old-metadata.db");
+        let v3 = Connection::open(&old).unwrap();
+        v3.execute_batch(include_str!("../migrations/metadata/001_init.sql"))
+            .unwrap();
+        v3.execute_batch(sovra_sequencer_sqlite::SCHEMA).unwrap();
+        v3.execute_batch(sovra_sequencer_sqlite::REGISTRY_SCHEMA)
+            .unwrap();
+        v3.pragma_update(None, "user_version", 3).unwrap();
+        sovra_sequencer_sqlite::provision_registered_leaf(
+            &v3,
+            Leaf {
+                device: DeviceId(7),
+                kind: LeafKind::Member,
+            },
+        )
+        .unwrap();
+        drop(v3);
+
+        let queue_version = pragma_i64(&queue, "user_version");
+        drop(Databases::open(&old, &queue).unwrap());
+        assert_eq!(pragma_i64(&old, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), queue_version);
+        let registered: i64 = Connection::open(&old)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sequencer_registered_leaves
+                 WHERE device_id = ?1 AND executor = 0",
+                [7_u128.to_be_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(registered, 1);
     }
 
     #[test]

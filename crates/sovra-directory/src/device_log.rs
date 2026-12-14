@@ -225,6 +225,24 @@ pub(super) struct DeviceLog {
 }
 
 impl DeviceLog {
+    pub(super) fn verify_key_package(
+        &self,
+        persona: PersonaId,
+        device: DeviceId,
+        package: &KeyPackage,
+    ) -> Result<(), DirectoryError> {
+        let signer = self.active(device).ok_or(DirectoryError)?;
+        if package.kind == PackageKind::LastResort
+            && self
+                .fallbacks
+                .get(&device)
+                .is_some_and(|history| !history.current.matches(package))
+        {
+            return Err(DirectoryError);
+        }
+        package.verify_signature(persona, signer)
+    }
+
     pub(super) fn empty() -> Self {
         Self {
             events: Vec::new(),
@@ -456,17 +474,7 @@ impl VerifiedDeviceLog {
         device: DeviceId,
         package: &KeyPackage,
     ) -> Result<(), DirectoryError> {
-        let signer = self.active_device(device).ok_or(DirectoryError)?;
-        if package.kind == PackageKind::LastResort
-            && self
-                .log
-                .fallbacks
-                .get(&device)
-                .is_some_and(|history| !history.current.matches(package))
-        {
-            return Err(DirectoryError);
-        }
-        package.verify_signature(self.persona, signer)
+        self.log.verify_key_package(self.persona, device, package)
     }
 
     pub fn events(&self) -> &[DeviceEvent] {

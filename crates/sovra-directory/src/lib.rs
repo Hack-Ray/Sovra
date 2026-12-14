@@ -15,6 +15,11 @@ pub use device_log::{
 };
 pub use packages::{KeyPackage, PackageKind};
 
+pub enum StoredPackage {
+    Available(KeyPackage),
+    Spent(u128),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct AccountId(pub u128);
 
@@ -66,6 +71,69 @@ impl fmt::Debug for Directory {
 }
 
 impl Directory {
+    /// Rebuild a persona loaded from the server's trusted metadata store.
+    pub fn restore_persona(
+        &mut self,
+        account: AccountId,
+        persona: PersonaId,
+        events: &[DeviceEvent],
+    ) -> Result<(), DirectoryError> {
+        let Some(DeviceEvent::Enrolled(initial)) = events.first() else {
+            return Err(DirectoryError);
+        };
+        if self.personas.contains_key(&persona) {
+            return Err(DirectoryError);
+        }
+        let mut log = DeviceLog::empty();
+        let mut devices = Vec::new();
+        for event in events {
+            log.apply(persona, initial.device, *event)?;
+            if let DeviceEvent::Enrolled(record) | DeviceEvent::EnrolledV2(record) = event {
+                if self.device_personas.contains_key(&record.device.id) {
+                    return Err(DirectoryError);
+                }
+                devices.push(record.device.id);
+            }
+        }
+        for device in devices {
+            self.device_personas.insert(device, persona);
+        }
+        self.personas.insert(
+            persona,
+            Persona {
+                owner: account,
+                root: initial.device,
+                log,
+            },
+        );
+        Ok(())
+    }
+
+    /// Restore active inventory and replay tombstones from the same transaction.
+    pub fn restore_packages(
+        &mut self,
+        persona: PersonaId,
+        device: DeviceId,
+        records: impl IntoIterator<Item = StoredPackage>,
+    ) -> Result<(), DirectoryError> {
+        let log = &self.personas.get(&persona).ok_or(DirectoryError)?.log;
+        if log.active(device).is_none() || self.packages.contains_key(&device) {
+            return Err(DirectoryError);
+        }
+        let mut stock = Packages::default();
+        for record in records {
+            match record {
+                StoredPackage::Available(package) => {
+                    log.verify_key_package(persona, device, &package)?;
+                    stock.upload(package)?;
+                }
+                StoredPackage::Spent(id) => stock.restore_spent(id)?,
+            }
+        }
+        self.packages.insert(device, stock);
+        Ok(())
+    }
+
     pub fn prepare_persona(&self, account: AccountId) -> Result<PersonaBootstrap, DirectoryError> {
         let mut bytes = [0_u8; 16];
         getrandom::getrandom(&mut bytes).map_err(|_| DirectoryError)?;

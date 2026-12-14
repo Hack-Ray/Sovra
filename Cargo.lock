@@ -1458,6 +1458,7 @@ dependencies = [
  "ed25519-dalek",
  "rusqlite",
  "sovra-directory",
+ "sovra-directory-sqlite",
  "sovra-ports",
  "sovra-protocol",
  "sovra-queue",
@@ -1483,6 +1484,19 @@ dependencies = [
  "getrandom 0.2.17",
  "sha2",
  "sovra-protocol",
+]
+
+[[package]]
+name = "sovra-directory-sqlite"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sovra-directory",
+ "sovra-protocol",
+ "tempfile",
 ]
 
 [[package]]
@@ -1539,6 +1553,7 @@ dependencies = [
  "rusqlite",
  "same-file",
  "sha2",
+ "sovra-directory-sqlite",
  "sovra-ports",
  "sovra-protocol",
  "sovra-queue",
