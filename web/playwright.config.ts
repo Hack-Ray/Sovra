@@ -15,6 +15,7 @@ export default defineConfig({
   webServer: {
     command: "npm run build && npm run preview -- --host localhost --port 4173 --strictPort",
     url: "http://localhost:4173",
+    timeout: 180_000,
     reuseExistingServer: false
   }
 });

@@ -12,3 +12,6 @@ web/node_modules/
 web/dist/
 web/playwright-report/
 web/test-results/
+
+/crates/sovra-client-wasm/target/
+/web/public/crypto-wasm/

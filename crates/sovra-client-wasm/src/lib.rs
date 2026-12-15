@@ -1,0 +1,367 @@
+use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
+use openmls::prelude::*;
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use serde::{Deserialize, Serialize};
+use wasm_bindgen::prelude::*;
+
+const SNAPSHOT_VERSION: u8 = 1;
+const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+
+#[derive(Deserialize, Serialize)]
+struct Commit {
+    packet: Vec<u8>,
+    welcome: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct StoredDevice {
+    version: u8,
+    label: String,
+    signer: SignatureKeyPair,
+    storage: Vec<(Vec<u8>, Vec<u8>)>,
+    group_id: Option<Vec<u8>>,
+    pending: Option<Commit>,
+    accepted: Option<Commit>,
+}
+
+#[derive(Serialize)]
+struct DeviceSnapshot<'a> {
+    version: u8,
+    label: &'a str,
+    signer: &'a SignatureKeyPair,
+    storage: Vec<(&'a Vec<u8>, &'a Vec<u8>)>,
+    group_id: Option<&'a [u8]>,
+    pending: &'a Option<Commit>,
+    accepted: &'a Option<Commit>,
+}
+
+#[wasm_bindgen]
+pub struct Device {
+    provider: OpenMlsRustCrypto,
+    label: String,
+    signer: SignatureKeyPair,
+    credential: CredentialWithKey,
+    group: Option<MlsGroup>,
+    pending: Option<Commit>,
+    accepted: Option<Commit>,
+}
+
+#[wasm_bindgen]
+impl Device {
+    #[wasm_bindgen(constructor)]
+    pub fn new(label: &str) -> Result<Device, JsError> {
+        let provider = OpenMlsRustCrypto::default();
+        let signer = SignatureKeyPair::new(SUITE.signature_algorithm())
+            .map_err(|_| JsError::new("could not generate device signing key"))?;
+        let credential = credential(label, &signer);
+        Ok(Self {
+            provider,
+            label: label.to_owned(),
+            signer,
+            credential,
+            group: None,
+            pending: None,
+            accepted: None,
+        })
+    }
+
+    /// The worker seals these bytes before writing them to persistent storage.
+    pub fn snapshot(&self) -> Result<Vec<u8>, JsError> {
+        let storage = self
+            .provider
+            .storage()
+            .values
+            .read()
+            .map_err(|_| JsError::new("could not read device storage"))?;
+        let mut entries: Vec<_> = storage.iter().collect();
+        entries.sort_unstable_by_key(|(key, _)| *key);
+        serde_json::to_vec(&DeviceSnapshot {
+            version: SNAPSHOT_VERSION,
+            label: &self.label,
+            signer: &self.signer,
+            storage: entries,
+            group_id: self.group.as_ref().map(|group| group.group_id().as_slice()),
+            pending: &self.pending,
+            accepted: &self.accepted,
+        })
+        .map_err(|_| JsError::new("could not serialize device state"))
+    }
+
+    pub fn restore(snapshot: &[u8]) -> Result<Device, JsError> {
+        let state: StoredDevice = serde_json::from_slice(snapshot)
+            .map_err(|_| JsError::new("invalid stored device state"))?;
+        if state.version != SNAPSHOT_VERSION {
+            return Err(JsError::new("unsupported stored device version"));
+        }
+        let provider = OpenMlsRustCrypto::default();
+        *provider
+            .storage()
+            .values
+            .write()
+            .map_err(|_| JsError::new("could not restore device storage"))? =
+            state.storage.into_iter().collect();
+        let group = state
+            .group_id
+            .map(|id| {
+                MlsGroup::load(provider.storage(), &GroupId::from_slice(&id))
+                    .map_err(|_| JsError::new("could not restore group"))?
+                    .ok_or_else(|| JsError::new("stored group is missing"))
+            })
+            .transpose()?;
+        if group.as_ref().and_then(MlsGroup::pending_commit).is_some() != state.pending.is_some()
+            || (group.is_none() && state.accepted.is_some())
+        {
+            return Err(JsError::new("inconsistent stored commit state"));
+        }
+        let credential = credential(&state.label, &state.signer);
+        Ok(Self {
+            provider,
+            label: state.label,
+            signer: state.signer,
+            credential,
+            group,
+            pending: state.pending,
+            accepted: state.accepted,
+        })
+    }
+
+    pub fn key_package(&self) -> Result<Vec<u8>, JsError> {
+        require_idle(self.group.is_none())?;
+        let bundle = KeyPackage::builder()
+            .build(SUITE, &self.provider, &self.signer, self.credential.clone())
+            .map_err(|_| JsError::new("could not generate KeyPackage"))?;
+        bundle
+            .key_package()
+            .tls_serialize_detached()
+            .map_err(|_| JsError::new("could not serialize KeyPackage"))
+    }
+
+    pub fn create_group(&mut self, package: &[u8]) -> Result<Vec<u8>, JsError> {
+        require_idle(self.group.is_none())?;
+        let peer = KeyPackageIn::tls_deserialize_exact(package)
+            .and_then(|package| {
+                package
+                    .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+                    .map_err(|_| tls_codec::Error::InvalidInput)
+            })
+            .map_err(|_| JsError::new("invalid peer KeyPackage"))?;
+        let config = MlsGroupCreateConfig::builder()
+            .ciphersuite(SUITE)
+            .use_ratchet_tree_extension(true)
+            .build();
+        let mut group = MlsGroup::new(
+            &self.provider,
+            &self.signer,
+            &config,
+            self.credential.clone(),
+        )
+        .map_err(|_| JsError::new("could not initialize group"))?;
+        let (commit, welcome, _) = group
+            .add_members(&self.provider, &self.signer, &[peer])
+            .map_err(|_| JsError::new("could not add peer"))?;
+        let packet = encode(&commit)?;
+        self.pending = Some(Commit {
+            packet: packet.clone(),
+            welcome: encode(&welcome)?,
+        });
+        self.group = Some(group);
+        Ok(packet)
+    }
+
+    pub fn join(&mut self, packet: &[u8]) -> Result<(), JsError> {
+        require_idle(self.group.is_none())?;
+        let MlsMessageBodyIn::Welcome(welcome) = decode(packet)?.extract() else {
+            return Err(JsError::new("expected a Welcome packet"));
+        };
+        let config = MlsGroupJoinConfig::builder()
+            .use_ratchet_tree_extension(true)
+            .build();
+        let group = StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None)
+            .and_then(|staged| staged.into_group(&self.provider))
+            .map_err(|_| JsError::new("could not join group"))?;
+        self.group = Some(group);
+        Ok(())
+    }
+
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, JsError> {
+        self.require_active_group()?;
+        let group = self.group.as_mut().ok_or_else(no_group)?;
+        let packet = group
+            .create_message(&self.provider, &self.signer, plaintext)
+            .map_err(|_| JsError::new("could not encrypt message"))?;
+        encode(&packet)
+    }
+
+    pub fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>, JsError> {
+        self.require_active_group()?;
+        let group = self.group.as_mut().ok_or_else(no_group)?;
+        let message = protocol_message(packet, ContentType::Application)?;
+        let content = group
+            .process_message(&self.provider, message)
+            .map_err(|_| JsError::new("could not decrypt message"))?
+            .into_content();
+        match content {
+            ProcessedMessageContent::ApplicationMessage(message) => Ok(message.into_bytes()),
+            _ => Err(JsError::new("expected an application message")),
+        }
+    }
+
+    pub fn create_commit(&mut self) -> Result<Vec<u8>, JsError> {
+        self.require_active_group()?;
+        let group = self.group.as_mut().ok_or_else(no_group)?;
+        let (message, _, _) = group
+            .self_update(&self.provider, &self.signer, LeafNodeParameters::default())
+            .map_err(|_| JsError::new("could not create commit"))?
+            .into_contents();
+        let packet = encode(&message)?;
+        self.pending = Some(Commit {
+            packet: packet.clone(),
+            welcome: Vec::new(),
+        });
+        Ok(packet)
+    }
+
+    /// Call only for a commit accepted by the sequencer. The initial Welcome can
+    /// be distributed only after the creator merges its own accepted commit.
+    pub fn apply_commit(&mut self, packet: &[u8]) -> Result<Vec<u8>, JsError> {
+        if let Some(accepted) = self
+            .accepted
+            .as_ref()
+            .filter(|commit| commit.packet == packet)
+        {
+            return Ok(accepted.welcome.clone());
+        }
+        let group = self.group.as_mut().ok_or_else(no_group)?;
+        if let Some(pending) = &self.pending {
+            if pending.packet == packet {
+                group
+                    .merge_pending_commit(&self.provider)
+                    .map_err(|_| JsError::new("could not apply local commit"))?;
+                let welcome = pending.welcome.clone();
+                self.accepted = self.pending.take();
+                return Ok(welcome);
+            }
+            if !pending.welcome.is_empty() {
+                return Err(JsError::new("initial commit is still pending"));
+            }
+        }
+
+        let message = protocol_message(packet, ContentType::Commit)?;
+        let content = group
+            .process_message(&self.provider, message)
+            .map_err(|_| JsError::new("could not process commit"))?
+            .into_content();
+        let ProcessedMessageContent::StagedCommitMessage(commit) = content else {
+            return Err(JsError::new("expected a commit"));
+        };
+        group
+            .merge_staged_commit(&self.provider, *commit)
+            .map_err(|_| JsError::new("could not apply peer commit"))?;
+        self.pending = None;
+        self.accepted = Some(Commit {
+            packet: packet.to_vec(),
+            welcome: Vec::new(),
+        });
+        Ok(Vec::new())
+    }
+}
+
+impl Device {
+    fn require_active_group(&self) -> Result<(), JsError> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|commit| !commit.welcome.is_empty())
+        {
+            return Err(JsError::new("initial commit is still pending"));
+        }
+        Ok(())
+    }
+}
+
+fn credential(label: &str, signer: &SignatureKeyPair) -> CredentialWithKey {
+    CredentialWithKey {
+        credential: BasicCredential::new(label.as_bytes().to_vec()).into(),
+        signature_key: signer.to_public_vec().into(),
+    }
+}
+
+fn require_idle(idle: bool) -> Result<(), JsError> {
+    if idle {
+        Ok(())
+    } else {
+        Err(JsError::new("device already belongs to a group"))
+    }
+}
+
+fn no_group() -> JsError {
+    JsError::new("device has no active group")
+}
+
+fn encode(message: &MlsMessageOut) -> Result<Vec<u8>, JsError> {
+    message
+        .to_bytes()
+        .map_err(|_| JsError::new("could not serialize MLS message"))
+}
+
+fn decode(packet: &[u8]) -> Result<MlsMessageIn, JsError> {
+    MlsMessageIn::tls_deserialize_exact(packet).map_err(|_| JsError::new("invalid MLS message"))
+}
+
+fn protocol_message(packet: &[u8], expected: ContentType) -> Result<ProtocolMessage, JsError> {
+    let message = decode(packet)?
+        .try_into_protocol_message()
+        .map_err(|_| JsError::new("expected an MLS protocol message"))?;
+    if message.content_type() != expected {
+        return Err(JsError::new("unexpected MLS content type"));
+    }
+    Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_invitation_and_persists_the_accepted_commit() {
+        let mut alice = Device::new("alice").unwrap();
+        let bob = Device::new("bob").unwrap();
+        let package = bob.key_package().unwrap();
+        let mut bob = Device::restore(&bob.snapshot().unwrap()).unwrap();
+
+        let initial = alice.create_group(&package).unwrap();
+        let mut alice = Device::restore(&alice.snapshot().unwrap()).unwrap();
+        assert_eq!(alice.group.as_ref().unwrap().epoch().as_u64(), 0);
+        let welcome = alice.apply_commit(&initial).unwrap();
+        assert!(!welcome.is_empty());
+        bob.join(&welcome).unwrap();
+
+        let mut alice = Device::restore(&alice.snapshot().unwrap()).unwrap();
+        assert_eq!(alice.apply_commit(&initial).unwrap(), welcome);
+        let ciphertext = alice.encrypt(b"hello").unwrap();
+        assert_eq!(bob.decrypt(&ciphertext).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn restores_local_commit_and_replaces_it_with_the_accepted_peer_commit() {
+        let mut alice = Device::new("alice").unwrap();
+        let mut bob = Device::new("bob").unwrap();
+        let initial = alice.create_group(&bob.key_package().unwrap()).unwrap();
+        bob.join(&alice.apply_commit(&initial).unwrap()).unwrap();
+
+        alice.create_commit().unwrap();
+        let accepted = bob.create_commit().unwrap();
+        let mut alice = Device::restore(&alice.snapshot().unwrap()).unwrap();
+        let mut bob = Device::restore(&bob.snapshot().unwrap()).unwrap();
+        assert_eq!(bob.group.as_ref().unwrap().epoch().as_u64(), 1);
+
+        assert!(bob.apply_commit(&accepted).unwrap().is_empty());
+        assert!(alice.apply_commit(&accepted).unwrap().is_empty());
+        let mut alice = Device::restore(&alice.snapshot().unwrap()).unwrap();
+        assert_eq!(alice.group.as_ref().unwrap().epoch().as_u64(), 2);
+        let ciphertext = bob.encrypt(b"new epoch").unwrap();
+        assert_eq!(alice.decrypt(&ciphertext).unwrap(), b"new epoch");
+        alice.create_commit().unwrap();
+    }
+}
