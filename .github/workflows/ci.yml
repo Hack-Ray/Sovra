@@ -51,6 +51,17 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      - name: Install WebAssembly toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown --component rustfmt --component clippy
+          cargo +stable install wasm-bindgen-cli --locked --version 0.2.130
+
+      - name: Check MLS WASM crate
+        run: |
+          cargo +stable fmt --manifest-path ../crates/sovra-client-wasm/Cargo.toml -- --check
+          cargo +stable clippy --manifest-path ../crates/sovra-client-wasm/Cargo.toml --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo +stable test --manifest-path ../crates/sovra-client-wasm/Cargo.toml --locked
+
       - run: npm ci
       - run: npm run lint
       - run: npm run check

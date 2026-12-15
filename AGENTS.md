@@ -57,6 +57,8 @@ cargo clippy --workspace -- -D warnings
 前端在 `web/` 使用 Node.js 24。安裝 Chromium 後，Playwright 會自行編譯前端並啟動預覽伺服器。
 
 ```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --locked --version 0.2.130
 cd web
 npm ci
 npm run lint
@@ -66,6 +68,8 @@ npx playwright install chromium
 npm run test:e2e
 npm run build
 ```
+
+本機先執行 `npm run build:wasm`，再用 `npm run dev` 測試加密流程。`features/web_crypto.feature` 的驗收由 `web/tests/e2e/crypto.spec.ts` 執行。
 
 ## 結構
 

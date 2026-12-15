@@ -4,7 +4,7 @@ import globals from "globals";
 import ts from "typescript-eslint";
 
 export default [
-  { ignores: ["dist/**", "playwright-report/**", "test-results/**"] },
+  { ignores: ["dist/**", "playwright-report/**", "public/crypto-wasm/**", "test-results/**"] },
   js.configs.recommended,
   ...ts.configs.recommended,
   ...svelte.configs.recommended,

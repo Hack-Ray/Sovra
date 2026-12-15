@@ -1,9 +1,13 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { defineConfig, type Plugin } from "vite";
 
-const publicFiles = ["manifest.webmanifest", "icons/sovra-192.png", "icons/sovra-512.png"];
+const publicFiles = [
+  "manifest.webmanifest", "icons/sovra-192.png", "icons/sovra-512.png",
+  "crypto-wasm/sovra_client_wasm.js", "crypto-wasm/sovra_client_wasm_bg.wasm",
+];
 const contentSecurityPolicy = [
   "default-src 'self'",
   "script-src 'self' 'wasm-unsafe-eval'",
@@ -55,6 +59,15 @@ function staticPwa(): Plugin {
 }
 
 export default defineConfig({
-  build: { assetsInlineLimit: 0 },
+  build: {
+    assetsInlineLimit: 0,
+    rolldownOptions: {
+      input: {
+        app: fileURLToPath(new URL("./index.html", import.meta.url)),
+        "crypto-port": fileURLToPath(new URL("./src/crypto/port.ts", import.meta.url)),
+      },
+      preserveEntrySignatures: "strict",
+    },
+  },
   plugins: [svelte(), staticPwa()]
 });
