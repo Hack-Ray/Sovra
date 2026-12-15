@@ -31,6 +31,11 @@ binaries         sovra-server、sovra-bridge（composition root，唯一組裝 a
 - 步驟定義使用 cucumber-rs；domain 層的情境用 in-memory adapter 與假時鐘跑，不碰網路或磁碟。
 - 對應 engineering-workflow：CHALLENGE 階段產出情境，BUILD 前固定。
 
+### 瀏覽器聊天預覽
+
+- 聊天狀態由本機 store 管理，包含訊息傳送狀態、重送、回覆與收回。頻道主列表保留討論串起始訊息及回覆數。
+- 瀏覽器 `ChatTransport` 以信封、送達序號、確認與游標續傳描述傳輸。在接入 WebSocket 和 MLS 前，記憶體 adapter 只處理本機產生的不透明測試資料，訊息文字留在該分頁的 store。
+
 ## 後果
 - 新增傳輸、推播或 agent 時只寫 adapter，不改 domain。
 - 多一層間接；以「只在擴充點建 port」控制複雜度。
