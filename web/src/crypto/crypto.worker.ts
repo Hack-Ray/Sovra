@@ -1,3 +1,4 @@
+import { validOperationId } from "./operation-id";
 import type { CryptoOperation, CryptoReply, CryptoRequest } from "./port";
 import { EncryptedSnapshotStore } from "./storage";
 
@@ -9,6 +10,7 @@ interface MlsDevice {
   decrypt(bytes: Uint8Array): Uint8Array;
   create_commit(): Uint8Array;
   apply_commit(bytes: Uint8Array): Uint8Array;
+  pending_commit(): Uint8Array;
   snapshot(): Uint8Array;
   free(): void;
 }
@@ -42,6 +44,9 @@ function loadWasm(): Promise<MlsModule> {
     wasm = import(/* @vite-ignore */ path.href).then(async (module: MlsModule) => {
       await module.default();
       return module;
+    }).catch(() => {
+      wasm = undefined;
+      throw new Error("Crypto module unavailable");
     });
   }
   return wasm;
@@ -57,6 +62,12 @@ function invoke(device: MlsDevice, operation: CryptoOperation): Uint8Array {
     case "createCommit": return device.create_commit();
     case "applyCommit": return device.apply_commit(operation.bytes);
   }
+}
+
+async function commandDigest(command: CryptoOperation): Promise<string> {
+  if (!("bytes" in command)) return "";
+  const hash = await crypto.subtle.digest("SHA-256", new Uint8Array(command.bytes));
+  return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function start(profile: string) {
@@ -142,21 +153,65 @@ function start(profile: string) {
     let device: MlsDevice | undefined;
     let queue = Promise.resolve();
 
-    async function execute(request: CryptoRequest): Promise<CryptoReply> {
+    async function getDevice(storage: EncryptedSnapshotStore, create: boolean): Promise<MlsDevice | undefined> {
+      if (device) return device;
+      const snapshot = await storage.load();
+      if (snapshot === null && !create) return undefined;
+      const module = await loadWasm();
+      device = snapshot === null ? new module.Device(profile) : module.Device.restore(snapshot);
+      return device;
+    }
+
+    function discardDevice() {
+      const invalid = device;
+      device = undefined;
       try {
-        const module = await loadWasm();
-        store ??= await EncryptedSnapshotStore.open(profile);
-        if (!device) {
-          const snapshot = await store.load();
-          device = snapshot === null ? new module.Device(profile) : module.Device.restore(snapshot);
-        }
-        const bytes = invoke(device, request.operation);
-        await store.save(device.snapshot());
-        return { id: request.id, ok: true, bytes };
+        invalid?.free();
       } catch {
-        device?.free();
-        device = undefined;
-        return { id: request.id, ok: false };
+        // Restore from the last committed snapshot even if WASM cleanup traps.
+      }
+    }
+
+    async function execute(request: CryptoRequest): Promise<CryptoReply> {
+      const { id, operation } = request;
+      try {
+        if ("operationId" in operation && !validOperationId(operation.operationId)) {
+          return { id, ok: false };
+        }
+        store ??= await EncryptedSnapshotStore.open(profile);
+        if (operation.name === "pendingCommit") {
+          const packet = (await getDevice(store, false))?.pending_commit();
+          return { id, ok: true, value: packet?.length ? packet : null };
+        }
+        if (operation.name === "confirm") {
+          await store.confirm(operation.operationId, operation.requireConfirmed);
+          return { id, ok: true, value: null };
+        }
+
+        const receipt = await store.loadResult(operation.operationId);
+        if (operation.name === "recover") {
+          const value = receipt && receipt !== "confirmed" ? {
+            operation: receipt.operation, bytes: receipt.bytes,
+          } : null;
+          return { id, ok: true, value };
+        }
+        if (operation.name !== "execute" || receipt === "confirmed") return { id, ok: false };
+
+        const { command, operationId } = operation;
+        const digest = await commandDigest(command);
+        if (receipt) {
+          if (receipt.operation !== command.name || receipt.digest !== digest) return { id, ok: false };
+          return { id, ok: true, value: receipt.bytes };
+        }
+
+        const current = await getDevice(store, true);
+        if (!current) return { id, ok: false };
+        const bytes = invoke(current, command);
+        await store.save(current.snapshot(), { id: operationId, receipt: { operation: command.name, digest, bytes } });
+        return { id, ok: true, value: bytes };
+      } catch {
+        discardDevice();
+        return { id, ok: false };
       }
     }
 

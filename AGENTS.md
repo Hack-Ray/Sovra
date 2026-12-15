@@ -69,7 +69,7 @@ npm run test:e2e
 npm run build
 ```
 
-本機先執行 `npm run build:wasm`，再用 `npm run dev` 測試加密流程。`features/web_crypto.feature` 的驗收由 `web/tests/e2e/crypto.spec.ts` 執行。
+本機先執行 `npm run build:wasm`，再用 `npm run dev` 測試加密流程。`features/web_crypto.feature` 與 `features/web_crypto_recovery.feature` 的驗收由 `web/tests/e2e/crypto.spec.ts` 執行。
 
 ## 結構
 
