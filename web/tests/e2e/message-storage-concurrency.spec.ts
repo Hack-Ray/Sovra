@@ -2,8 +2,8 @@ import { expect, test } from "@playwright/test";
 import type { LocalMessage } from "../../src/messages/store";
 import { openStore } from "./open-message-store";
 
-const first: LocalMessage = { groupId: "group", id: "first", time: 1, text: "第一則訊息", threadId: "first-thread" };
-const second: LocalMessage = { groupId: "group", id: "second", time: 2, text: "第二則訊息", threadId: "second-thread" };
+const first: LocalMessage = { groupId: "group", id: "first", time: 1, senderId: "sender-one", text: "第一則訊息", threadId: "first-thread" };
+const second: LocalMessage = { groupId: "group", id: "second", time: 2, senderId: "sender-two", text: "第二則訊息", threadId: "second-thread" };
 
 test("兩個分頁同時初次寫入共用一把金鑰，並保留各討論串最新的已讀位置", async ({ page, context }) => {
   const otherPage = await context.newPage();
@@ -32,7 +32,7 @@ test("兩個分頁同時初次寫入共用一把金鑰，並保留各討論串�
   });
   const keys = await page.evaluate(async () => {
     const database = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open("sovra-messages");
+      const request = indexedDB.open("sovra-messages-profile:test-profile");
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
@@ -54,7 +54,7 @@ test("本機儲存異常改動訊息時間後，讀取會拒絕該筆資料", as
   await store.evaluate((store, message) => store.put([message]), first);
   await page.evaluate(async ({ groupId, id }) => {
     const database = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open("sovra-messages");
+      const request = indexedDB.open("sovra-messages-profile:test-profile");
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
@@ -117,3 +117,71 @@ for (const all of [false, true]) {
     expect((await clearing.evaluate((store) => store.page("group", { limit: 10 }))).messages).toEqual([first]);
   });
 }
+
+test("同群組的角色各自讀取、匯出與清除本機訊息及已讀位置", async ({ page, context }) => {
+  const home = await openStore(page, "home");
+  const work = await openStore(await context.newPage(), "work");
+  const other = { ...first, senderId: second.senderId, text: second.text, time: 2 };
+  await home.evaluate((store, message) => store.put([message]), first);
+  await work.evaluate((store, message) => store.put([message]), other);
+  await home.evaluate((store, { groupId, id, time, threadId }) => store.markRead(groupId, { id, time, threadId }), first);
+  await work.evaluate((store, { groupId, id, time, threadId }) => store.markRead(groupId, { id, time, threadId }), other);
+
+  const exported = await home.evaluate(async (store, { groupId }) => {
+    const key = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    const backup = await store.exportEncrypted(groupId, key);
+    const decode = (profile: string) => crypto.subtle.decrypt({
+      name: "AES-GCM", iv: Uint8Array.from(backup.iv),
+      additionalData: new TextEncoder().encode(JSON.stringify(["sovra-messages-export", 2, profile, groupId])),
+    }, key, Uint8Array.from(backup.ciphertext));
+    const data = JSON.parse(new TextDecoder().decode(await decode("home")));
+    const wrongRoleRejected = await decode("work").then(() => false, () => true);
+    return { data, wrongRoleRejected };
+  }, first);
+  expect(exported.data.messages).toEqual([first]);
+  expect(exported.data.reads).toEqual([{
+    groupId: first.groupId, positions: [{ id: first.id, time: first.time, threadId: first.threadId }],
+  }]);
+  expect(exported.wrongRoleRejected).toBe(true);
+
+  const read = (store: typeof home) => store.evaluate(async (store, first) => ({
+    messages: (await store.page(first.groupId, { limit: 10 })).messages,
+    position: await store.readPosition(first.groupId, first.threadId),
+  }), first);
+  expect(await read(home)).toEqual({ messages: [first], position: { id: first.id, time: 1 } });
+  expect(await read(work)).toEqual({ messages: [other], position: { id: first.id, time: 2 } });
+  await home.evaluate((store) => store.clear());
+  expect(await read(home)).toEqual({ messages: [], position: null });
+  expect(await read(work)).toEqual({ messages: [other], position: { id: first.id, time: 2 } });
+});
+
+test("跨分頁相同重送只保留一筆，訊息 ID 衝突不覆寫也不部分寫入", async ({ page, context }) => {
+  const [left, right] = await Promise.all([openStore(page), openStore(await context.newPage())]);
+  await Promise.all([
+    left.evaluate((store, same) => store.put([same, same]), first),
+    right.evaluate((store, same) => store.put([same]), first),
+  ]);
+  const conflict = await right.evaluate(async (store, { first, second }) => {
+    try {
+      await store.put([second, { ...first, senderId: second.senderId }]);
+      return null;
+    } catch (error) {
+      return error instanceof Error ? { name: error.name, message: error.message } : null;
+    }
+  }, { first, second });
+  expect(conflict).toEqual({
+    name: "MessageStorageConflictError", message: "Message ID already belongs to a different message",
+  });
+  expect(await left.evaluate(async (store) => (await store.page("group", { limit: 10 })).messages)).toEqual([first]);
+
+  const sent = { ...second, id: "race" };
+  const alternate = { ...sent, senderId: first.senderId };
+  const race = await Promise.allSettled([
+    left.evaluate((store, message) => store.put([message]), sent),
+    right.evaluate((store, message) => store.put([message]), alternate),
+  ]);
+  expect(race.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+  expect(race.filter((result) => result.status === "rejected")).toHaveLength(1);
+  const winner = race[0].status === "fulfilled" ? sent : alternate;
+  expect(await right.evaluate(async (store) => (await store.page("group", { limit: 10 })).messages)).toEqual([winner, first]);
+});

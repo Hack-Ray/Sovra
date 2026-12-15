@@ -5,6 +5,7 @@ export interface MessagePosition {
 
 export interface LocalMessage extends MessagePosition {
   groupId: string;
+  senderId: string;
   text: string;
   threadId: string | null;
 }
@@ -26,9 +27,16 @@ export interface LocalReadPosition extends MessagePosition {
 }
 
 export interface EncryptedMessageExport {
-  version: 1;
+  version: 2;
   iv: number[];
   ciphertext: number[];
+}
+
+export class MessageStorageConflictError extends Error {
+  constructor() {
+    super("Message ID already belongs to a different message");
+    this.name = "MessageStorageConflictError";
+  }
 }
 
 export interface MessageStore {
