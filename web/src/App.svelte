@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
   import { AuthError, httpAuthApi, type AuthApi } from "./auth";
+  import Chat from "./chat/Chat.svelte";
+  import { createChatModel } from "./chat/model";
+  import { InMemoryTransport } from "./chat/transport";
   import Login from "./Login.svelte";
   import { readLoginHandle, saveLoginHandle } from "./login-store";
   import { messageStorageEvents } from "./messages/browser";
@@ -39,6 +42,19 @@
   let checkSequence = 0;
   const isLogin = $derived(route.hash === "#/login");
   const isChat = $derived(route.hash === "#/chats" || route.hash === "#/chat");
+  const scenario = import.meta.env.MODE === "e2e" ? new URLSearchParams(window.location.search) : null;
+  const chat = createChatModel(
+    new InMemoryTransport({ failFirst: scenario?.get("chat") === "retry" }),
+    scenario?.get("chat") === "history" ? 1000 : undefined,
+  );
+
+  function openChatDetail() {
+    window.location.hash = "#/chat";
+  }
+
+  function openChatList() {
+    window.location.hash = "#/chats";
+  }
 
   function updateTitle() {
     document.title = `${route.label} · Sovra`;
@@ -232,10 +248,13 @@
         {register}
         {signIn}
       />
-    {:else if isChat && session !== null}
-      <p class="session-status" role="status">
-        {sessionStatus === "verified" ? "已登入" : sessionStatus === "checking" ? "正在確認登入狀態" : "暫時無法確認登入狀態。"}
-      </p>
+    {:else if isChat}
+      {#if session !== null}
+        <p class="session-status" role="status">
+          {sessionStatus === "verified" ? "已登入" : sessionStatus === "checking" ? "正在確認登入狀態" : "暫時無法確認登入狀態。"}
+        </p>
+      {/if}
+      <Chat model={chat} mode={route.hash === "#/chats" ? "list" : "detail"} openDetail={openChatDetail} openList={openChatList} />
     {/if}
   </main>
 </div>
