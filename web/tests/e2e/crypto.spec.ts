@@ -243,15 +243,16 @@ test("持有分頁在解密快照提交後關閉，其他分頁可重取並先�
     const entry = files.find((file) => /^message-storage-[^/]+\.js$/.test(file));
     expect(entry).toBeTruthy();
     const saved = await follower.port.evaluate(async (port, { operationId, entry }) => {
-      const { messageStore } = await import(`/assets/${entry}`);
+      const { openMessageStore } = await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
+      const store = openMessageStore("crypto-recovery-profile");
       await port.confirm(operationId, async (plaintext) => {
-        await messageStore.put([{
-          groupId: "crypto-recovery", id: operationId, time: 1, threadId: null,
+        await store.put([{
+          groupId: "crypto-recovery", id: operationId, time: 1, threadId: null, senderId: "test-sender",
           text: new TextDecoder().decode(plaintext),
         }]);
       });
       await port.confirm(operationId);
-      return { result: await port.recover(operationId), page: await messageStore.page("crypto-recovery", { limit: 1 }) };
+      return { result: await port.recover(operationId), page: await store.page("crypto-recovery", { limit: 1 }) };
     }, { operationId, entry });
     expect(saved.result).toBeNull();
     expect(saved.page.messages[0].text).toBe("已提交但未回覆");

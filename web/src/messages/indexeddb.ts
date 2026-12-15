@@ -1,19 +1,19 @@
 import {
-  checkPosition, checkQuery, comparePosition, exportData, matchesQuery, messagePage, seal, unseal,
-  type ReadPositions, type SealedRecord,
+  checkPosition, checkQuery, comparePosition, exportData, matchesQuery, messageDatabaseName, messagePage,
+  prepareMessageBatch, sameMessage, seal, unseal, validateMessageProfile, type ReadPositions, type SealedRecord,
 } from "./record";
 import {
-  MessageStorageQuotaError, type LocalMessage, type LocalReadPosition, type MessagePage,
+  MessageStorageConflictError, MessageStorageQuotaError, type LocalMessage, type LocalReadPosition, type MessagePage,
   type MessagePosition, type MessageQuery, type MessageStore,
 } from "./store";
 
-const databaseName = "sovra-messages";
 const chronological = "chronological";
 const keySlot = "content";
 const globalClear = "clear-all";
 const groupClear = "clear-group";
 
 type MessageRecord = SealedRecord & Pick<LocalMessage, "groupId" | "id" | "time">;
+type MessageContents = Pick<LocalMessage, "senderId" | "text" | "threadId">;
 type ReadRecord = SealedRecord & { groupId: string };
 
 function result<T>(request: IDBRequest<T>): Promise<T> {
@@ -44,17 +44,9 @@ async function verifyGenerations(
   }
 }
 
-function sameRevision(left?: ReadRecord, right?: ReadRecord): boolean {
+function sameRevision(left?: SealedRecord, right?: SealedRecord): boolean {
   if (!left || !right) return left === right;
   return left.iv.byteLength === right.iv.byteLength && left.iv.every((byte, index) => byte === right.iv[index]);
-}
-
-function messageScope({ groupId, id, time }: Pick<LocalMessage, "groupId" | "id" | "time">): string {
-  return JSON.stringify([databaseName, 1, "message", groupId, id, time]);
-}
-
-function readScope(groupId: string): string {
-  return JSON.stringify([databaseName, 1, "read", groupId]);
 }
 
 function storedKeyIsUsable(key: CryptoKey): boolean {
@@ -68,7 +60,17 @@ export class IndexedDbMessageStore implements MessageStore {
   private key?: Promise<CryptoKey>;
   private persistenceRequested = false;
 
-  constructor(private readonly onQuotaExceeded?: () => void) {}
+  constructor(private readonly profile: string, private readonly onQuotaExceeded?: () => void) {
+    validateMessageProfile(profile);
+  }
+
+  private messageScope({ groupId, id, time }: Pick<LocalMessage, "groupId" | "id" | "time">): string {
+    return JSON.stringify(["sovra-messages", 2, this.profile, "message", groupId, id, time]);
+  }
+
+  private readScope(groupId: string): string {
+    return JSON.stringify(["sovra-messages", 2, this.profile, "read", groupId]);
+  }
 
   private async reportQuota<T>(operation: () => Promise<T>): Promise<T> {
     try {
@@ -84,7 +86,7 @@ export class IndexedDbMessageStore implements MessageStore {
 
   private open(): Promise<IDBDatabase> {
     if (this.database) return this.database;
-    const request = indexedDB.open(databaseName, 1);
+    const request = indexedDB.open(messageDatabaseName(this.profile), 1);
     request.onupgradeneeded = () => {
       const db = request.result;
       db.createObjectStore("messages", { keyPath: ["groupId", "id"] })
@@ -166,9 +168,8 @@ export class IndexedDbMessageStore implements MessageStore {
   }
 
   async put(messages: readonly LocalMessage[]): Promise<void> {
-    if (!messages.length) return;
-    const batch = messages.map((message) => ({ ...message }));
-    for (const message of batch) checkPosition(message);
+    const batch = prepareMessageBatch(messages);
+    if (!batch.length) return;
     this.requestPersistence();
     await this.reportQuota(async () => {
       const db = await this.open();
@@ -176,21 +177,44 @@ export class IndexedDbMessageStore implements MessageStore {
       const slots = [globalClear, ...[...groups].map((groupId) => [groupClear, groupId])];
       const generations = await this.transact(["keys"], "readonly", (tx) => readGenerations(tx, slots), db);
       const key = await this.contentKey();
-      const records = await Promise.all(batch.map(async ({ groupId, id, time, text, threadId }) => ({
-        groupId, id, time,
-        ...await seal(key, messageScope({ groupId, id, time }), { text, threadId }),
-      })));
-      await this.transact(["messages", "keys"], "readwrite", async (tx) => {
-        await verifyGenerations(tx, slots, generations);
+      function readCandidates(tx: IDBTransaction): Promise<(MessageRecord | undefined)[]> {
         const store = tx.objectStore("messages");
-        for (const record of records) store.put(record);
-      }, db);
+        return Promise.all(batch.map(({ groupId, id }) => result<MessageRecord | undefined>(store.get([groupId, id]))));
+      }
+
+      for (;;) {
+        const existing = await this.transact(["messages"], "readonly", readCandidates, db);
+        const records = await Promise.all(batch.map(async (message, index) => {
+          const previous = existing[index];
+          if (previous) {
+            if (!sameMessage(message, await this.decodeMessage(key, previous))) {
+              throw new MessageStorageConflictError();
+            }
+            return null;
+          }
+          const { groupId, id, time, senderId, text, threadId } = message;
+          const encrypted = await seal(key, this.messageScope(message), { senderId, text, threadId });
+          return { groupId, id, time, ...encrypted };
+        }));
+
+        const saved = await this.transact(["messages", "keys"], "readwrite", async (tx) => {
+          await verifyGenerations(tx, slots, generations);
+          const current = await readCandidates(tx);
+          if (current.some((record, index) => !sameRevision(record, existing[index]))) return false;
+          const store = tx.objectStore("messages");
+          for (const record of records) {
+            if (record) store.add(record);
+          }
+          return true;
+        }, db);
+        if (saved) return;
+      }
     });
   }
 
   private async decodeMessage(key: CryptoKey, record: MessageRecord): Promise<LocalMessage> {
     const { groupId, id, time } = record;
-    const content = await unseal<Pick<LocalMessage, "text" | "threadId">>(key, messageScope(record), record);
+    const content = await unseal<MessageContents>(key, this.messageScope(record), record);
     return { groupId, id, time, ...content };
   }
 
@@ -238,7 +262,7 @@ export class IndexedDbMessageStore implements MessageStore {
       result(tx.objectStore("reads").get(groupId)));
     if (!record) return null;
     const key = await this.contentKey();
-    const positions = await unseal<LocalReadPosition[]>(key, readScope(groupId), record);
+    const positions = await unseal<LocalReadPosition[]>(key, this.readScope(groupId), record);
     const position = positions.find((entry) => entry.threadId === threadId);
     return position ? { time: position.time, id: position.id } : null;
   }
@@ -255,12 +279,12 @@ export class IndexedDbMessageStore implements MessageStore {
       const load = (tx: IDBTransaction): Promise<ReadRecord | undefined> => result(tx.objectStore("reads").get(groupId));
       for (;;) {
         const previous = await this.transact(["reads"], "readonly", load, db);
-        const positions = previous ? await unseal<LocalReadPosition[]>(key, readScope(groupId), previous) : [];
+        const positions = previous ? await unseal<LocalReadPosition[]>(key, this.readScope(groupId), previous) : [];
         const index = positions.findIndex((entry) => entry.threadId === update.threadId);
         if (index === -1) positions.push(update);
         else if (comparePosition(positions[index], update) < 0) positions[index] = update;
         else return;
-        const record = { groupId, ...await seal(key, readScope(groupId), positions) };
+        const record = { groupId, ...await seal(key, this.readScope(groupId), positions) };
         const saved = await this.transact(["reads", "keys"], "readwrite", async (tx) => {
           await verifyGenerations(tx, slots, generations);
           if (!sameRevision(previous, await load(tx))) return false;
@@ -296,13 +320,13 @@ export class IndexedDbMessageStore implements MessageStore {
       result<MessageRecord[]>(tx.objectStore("messages").getAll(range)),
       result<ReadRecord | undefined>(tx.objectStore("reads").get(groupId)),
     ]));
-    if (!records.length && !read) return exportData(backupKey, [], []);
+    if (!records.length && !read) return exportData(backupKey, this.profile, groupId, [], []);
     const key = await this.contentKey();
     const [messages, reads] = await Promise.all([
       Promise.all(records.map((record) => this.decodeMessage(key, record))),
-      read ? unseal<LocalReadPosition[]>(key, readScope(groupId), read) : undefined,
+      read ? unseal<LocalReadPosition[]>(key, this.readScope(groupId), read) : undefined,
     ]);
     const positions: ReadPositions[] = reads ? [{ groupId, positions: reads }] : [];
-    return exportData(backupKey, messages, positions);
+    return exportData(backupKey, this.profile, groupId, messages, positions);
   }
 }

@@ -1,15 +1,27 @@
-import { checkPosition, checkQuery, comparePosition, exportData, matchesQuery, messagePage } from "./record";
+import {
+  checkPosition, checkQuery, comparePosition, exportData, matchesQuery, messagePage, prepareMessageBatch,
+  sameMessage, validateMessageProfile,
+} from "./record";
+import { MessageStorageConflictError } from "./store";
 import type { LocalMessage, LocalReadPosition, MessagePosition, MessageQuery, MessageStore } from "./store";
 
 export class MemoryMessageStore implements MessageStore {
   private readonly messages = new Map<string, Map<string, LocalMessage>>();
   private readonly reads = new Map<string, Map<string | null, LocalReadPosition>>();
 
+  constructor(private readonly profile: string) {
+    validateMessageProfile(profile);
+  }
+
   async put(messages: readonly LocalMessage[]): Promise<void> {
-    for (const message of messages) checkPosition(message);
-    for (const message of messages) {
+    const batch = prepareMessageBatch(messages);
+    for (const message of batch) {
+      const existing = this.messages.get(message.groupId)?.get(message.id);
+      if (existing && !sameMessage(existing, message)) throw new MessageStorageConflictError();
+    }
+    for (const message of batch) {
       const group = this.messages.get(message.groupId) ?? new Map<string, LocalMessage>();
-      group.set(message.id, { ...message });
+      if (!group.has(message.id)) group.set(message.id, message);
       this.messages.set(message.groupId, group);
     }
   }
@@ -53,6 +65,6 @@ export class MemoryMessageStore implements MessageStore {
     const messages = [...this.messages.get(groupId)?.values() ?? []];
     const group = this.reads.get(groupId);
     const reads = group ? [{ groupId, positions: [...group.values()] }] : [];
-    return exportData(key, messages, reads);
+    return exportData(key, this.profile, groupId, messages, reads);
   }
 }

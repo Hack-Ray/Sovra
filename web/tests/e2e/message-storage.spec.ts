@@ -3,7 +3,7 @@ import type { LocalMessage, MessagePosition } from "../../src/messages/store";
 import { openStore } from "./open-message-store";
 
 const first: LocalMessage = {
-  groupId: "first", id: "one", time: 1, text: "只在本機解密的字串", threadId: "private-thread",
+  groupId: "first", id: "one", time: 1, senderId: "sender-one", text: "只在本機解密的字串", threadId: "private-thread",
 };
 
 test("同時間的大量訊息穩定分頁，搜尋與清除限制在指定群組", async ({ page }) => {
@@ -59,7 +59,7 @@ test("訊息與討論串資訊在 IndexedDB 內加密，重新開頁仍可讀取
   const reopened = await openStore(page);
   const stored = await reopened.evaluate(async (store, first) => {
     const database = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open("sovra-messages");
+      const request = indexedDB.open("sovra-messages-profile:test-profile");
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
@@ -79,7 +79,7 @@ test("訊息與討論串資訊在 IndexedDB 內加密，重新開頁仍可讀取
     const decrypted = await crypto.subtle.decrypt({
       name: "AES-GCM",
       iv: Uint8Array.from(backup.iv),
-      additionalData: new TextEncoder().encode("sovra-messages-export-v1"),
+      additionalData: new TextEncoder().encode(JSON.stringify(["sovra-messages-export", 2, "test-profile", first.groupId])),
     }, backupKey, Uint8Array.from(backup.ciphertext));
     const payload = JSON.parse(new TextDecoder().decode(decrypted));
     const restored = await store.page(first.groupId, { limit: 1 });
@@ -100,6 +100,7 @@ test("訊息與討論串資訊在 IndexedDB 內加密，重新開頁仍可讀取
     };
   }, first);
   expect(stored.atRest).not.toContain(first.text);
+  expect(stored.atRest).not.toContain(first.senderId);
   expect(stored.atRest).not.toContain(first.threadId);
   expect(stored.messageFields).toEqual(["ciphertext", "groupId", "id", "iv", "time"]);
   expect(stored.readFields).toEqual(["ciphertext", "groupId", "iv"]);
@@ -107,7 +108,7 @@ test("訊息與討論串資訊在 IndexedDB 內加密，重新開頁仍可讀取
   expect(stored.page.messages).toEqual([first]);
   expect(stored.read).toEqual({ time: 1, id: "one" });
   expect(stored.backup).toEqual({
-    version: 1,
+    version: 2,
     payload: { messages: [first], reads: [{ groupId: first.groupId, positions: [{ threadId: first.threadId, time: 1, id: "one" }] }] },
   });
   expect(stored.cleared).toEqual([{ messages: [], read: null }, { messages: [], read: null }]);
@@ -117,29 +118,71 @@ test("配額不足顯示提示，交易回復且已存訊息保持可讀", async
   const store = await openStore(page);
   const outcome = await store.evaluate(async (store, first) => {
     await store.put([first]);
-    const put = IDBObjectStore.prototype.put;
-    IDBObjectStore.prototype.put = function (value, key) {
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function (value, key) {
       if (this.name === "messages" && value.id === "quota") {
         const transaction = this.transaction;
-        const request = put.call(this, value, key);
+        const request = add.call(this, value, key);
         request.addEventListener("success", () => {
           Object.defineProperty(transaction, "error", { value: new DOMException("test quota", "QuotaExceededError") });
           transaction.abort();
         });
         return request;
       }
-      return put.call(this, value, key);
+      return add.call(this, value, key);
     };
     let errorName: string | undefined;
     try {
-      await store.put([{ ...first, text: "改寫舊訊息" }, { ...first, id: "quota" }]);
+      await store.put([{ ...first, id: "queued" }, { ...first, id: "quota" }]);
     } catch (error) {
       if (error instanceof Error) errorName = error.name;
     } finally {
-      IDBObjectStore.prototype.put = put;
+      IDBObjectStore.prototype.add = add;
     }
     return { errorName, messages: (await store.page(first.groupId, { limit: 5 })).messages };
   }, first);
   expect(outcome).toEqual({ errorName: "MessageStorageQuotaError", messages: [first] });
   await expect(page.getByRole("alert")).toContainText("本機訊息儲存空間不足");
+});
+
+test("舊版未分角色的資料不會自動歸入新角色，清除角色也會保留原資料", async ({ page }) => {
+  const store = await openStore(page, "new-profile");
+  const marker = await page.evaluate(async () => {
+    const legacy = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("sovra-messages", 1);
+      request.onupgradeneeded = () => request.result.createObjectStore("messages");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = legacy.transaction("messages", "readwrite");
+        tx.objectStore("messages").put(Uint8Array.of(1, 2, 3), ["first", "one"]);
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+      return legacy.name;
+    } finally {
+      legacy.close();
+    }
+  });
+  expect(await store.evaluate(async (store) => (await store.page("first", { limit: 1 })).messages)).toEqual([]);
+  await store.evaluate((store) => store.clear());
+  const oldContents = await page.evaluate(async (marker) => {
+    const legacy = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(marker);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      return await new Promise<number[]>((resolve, reject) => {
+        const request = legacy.transaction("messages").objectStore("messages").get(["first", "one"]);
+        request.onsuccess = () => resolve(Array.from(request.result));
+        request.onerror = () => reject(request.error);
+      });
+    } finally {
+      legacy.close();
+    }
+  }, marker);
+  expect(oldContents).toEqual([1, 2, 3]);
 });
