@@ -88,8 +88,11 @@
 
 {#snippet messageRow(message: ChatMessage)}
   {@const quoted = message.replyTo ? messagesById.get(message.replyTo) : undefined}
-  <article class="chat-message" class:chat-own={message.own} data-testid="chat-message" data-message-id={message.id}>
-    {#if !message.own}
+  <article class="chat-message" class:chat-own={message.own}
+    class:chat-topic={conversation?.kind === "channel" && !message.threadId}
+    class:chat-topic-active={message.id === thread?.id}
+    data-testid="chat-message" data-message-id={message.id}>
+    {#if !message.own && (conversation?.kind !== "channel" || message.threadId)}
       {@render avatar(message.author.slice(0, 1), conversation?.kind === "channel")}
     {/if}
     <div class="chat-message-content">

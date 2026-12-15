@@ -69,13 +69,16 @@ for (const scheme of ["light", "dark"] as const) {
     await expect(page.getByRole("button", { name: /陳嘉/ })).toBeVisible();
     await info.attach("04-conversations", { body: await page.screenshot(), contentType: "image/png" });
     await page.getByRole("button", { name: /陳嘉/ }).click();
-    await expect(page.getByRole("textbox", { name: "訊息", exact: true })).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "訊息", exact: true })).toBeInViewport({ ratio: 1 });
     await info.attach("05-direct", { body: await page.screenshot(), contentType: "image/png" });
     await page.getByRole("link", { name: "對話列表", exact: true }).click();
     await page.getByRole("button", { name: /部署/ }).click();
+    await expect(page.getByText("正式環境部署改用藍綠切換", { exact: true })).toBeVisible();
+    await info.attach("06-channel", { body: await page.screenshot(), contentType: "image/png" });
     await page.getByTestId("chat-message").filter({ hasText: "正式環境部署改用藍綠切換" })
       .getByTestId("thread-toggle").click();
     await expect(page.getByRole("complementary", { name: "討論串", exact: true })).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "討論串回覆", exact: true })).toBeInViewport({ ratio: 1 });
     await info.attach("06-thread", { body: await page.screenshot(), contentType: "image/png" });
   });
 }

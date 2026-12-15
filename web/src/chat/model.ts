@@ -38,7 +38,7 @@ const conversations: Conversation[] = [
   { id: "direct", title: "陳嘉", subtitle: "已驗證聯絡人", kind: "direct", avatar: "陳", unread: 2 },
   { id: "channel", title: "部署", subtitle: "Sovra 開發組", kind: "channel", avatar: "#", unread: 3 },
   { id: "direct-wang", title: "王小安", subtitle: "已驗證聯絡人", kind: "direct", avatar: "王", unread: 0 },
-  { id: "channel-team", title: "# 開發組", subtitle: "團隊頻道", kind: "channel", avatar: "#", unread: 0 },
+  { id: "channel-team", title: "開發組", subtitle: "團隊頻道", kind: "channel", avatar: "#", unread: 0 },
 ];
 
 function history(size: number): ChatMessage[] {
@@ -80,6 +80,16 @@ function history(size: number): ChatMessage[] {
       id: "channel-review", conversationId: "channel", author: "陳嘉",
       text: "明天十點一起檢查這個版本。",
       time: "上午 11:52", own: false, status: "delivered",
+    },
+    {
+      id: "channel-ci", conversationId: "channel", author: "林語",
+      text: "部署流程增加瀏覽器驗證",
+      time: "中午 12:08", own: false, status: "delivered",
+    },
+    {
+      id: "channel-backup", conversationId: "channel", author: "王小安",
+      text: "驗證備份還原與回滾流程",
+      time: "下午 1:15", own: false, status: "delivered",
     },
     {
       id: "wang-start", conversationId: "direct-wang", author: "王小安",

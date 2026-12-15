@@ -197,7 +197,7 @@
   });
 </script>
 
-<div class="shell" class:login-route={isLogin}>
+<div class="shell" class:login-route={isLogin} class:chat-route={isChat}>
   <div class="sidebar">
     <header class="brand">
       <svg
