@@ -1,11 +1,22 @@
+import { validOperationId } from "./operation-id";
+
+export interface CryptoResult {
+  operation: CryptoOperation["name"];
+  bytes: Uint8Array;
+}
+
 export interface CryptoPort {
-  keyPackage(): Promise<Uint8Array>;
-  createGroup(keyPackage: Uint8Array): Promise<Uint8Array>;
-  join(welcome: Uint8Array): Promise<void>;
-  encrypt(plaintext: Uint8Array): Promise<Uint8Array>;
-  decrypt(ciphertext: Uint8Array): Promise<Uint8Array>;
-  createCommit(): Promise<Uint8Array>;
-  applyCommit(accepted: Uint8Array): Promise<Uint8Array>;
+  keyPackage(id: string): Promise<Uint8Array>;
+  createGroup(id: string, keyPackage: Uint8Array): Promise<Uint8Array>;
+  join(id: string, welcome: Uint8Array): Promise<void>;
+  encrypt(id: string, plaintext: Uint8Array): Promise<Uint8Array>;
+  decrypt(id: string, ciphertext: Uint8Array): Promise<Uint8Array>;
+  createCommit(id: string): Promise<Uint8Array>;
+  applyCommit(id: string, accepted: Uint8Array): Promise<Uint8Array>;
+  recover(id: string): Promise<CryptoResult | null>;
+  /** For decrypt, the callback must durably write to MessageStore before returning. */
+  confirm(id: string, persistDecryption?: (plaintext: Uint8Array) => Promise<void>): Promise<void>;
+  pendingCommit(): Promise<Uint8Array | null>;
   close(): void;
 }
 
@@ -13,13 +24,21 @@ export type CryptoOperation =
   | { name: "keyPackage" | "createCommit" }
   | { name: "createGroup" | "join" | "encrypt" | "decrypt" | "applyCommit"; bytes: Uint8Array };
 
+export type CryptoRequestOperation =
+  | { name: "execute"; operationId: string; command: CryptoOperation }
+  | { name: "recover"; operationId: string }
+  | { name: "confirm"; operationId: string; requireConfirmed: boolean }
+  | { name: "pendingCommit" };
+
 export interface CryptoRequest {
   id: string;
-  operation: CryptoOperation;
+  operation: CryptoRequestOperation;
 }
 
+type ReplyValue = Uint8Array | CryptoResult | null;
+
 export type CryptoReply =
-  | { id: string; ok: true; bytes: Uint8Array }
+  | { id: string; ok: true; value: ReplyValue }
   | { id: string; ok: false };
 
 export function openCryptoPort(profile: string): CryptoPort {
@@ -27,7 +46,7 @@ export function openCryptoPort(profile: string): CryptoPort {
 
   const worker = new Worker(new URL("./crypto.worker.ts", import.meta.url), { type: "module" });
   const pending = new Map<string, {
-    resolve: (bytes: Uint8Array) => void;
+    resolve: (value: ReplyValue) => void;
     reject: (error: Error) => void;
   }>();
   let closed = false;
@@ -47,13 +66,17 @@ export function openCryptoPort(profile: string): CryptoPort {
     const task = pending.get(reply.id);
     if (!task) return;
     pending.delete(reply.id);
-    if (reply.ok) task.resolve(reply.bytes);
+    if (reply.ok) task.resolve(reply.value);
     else task.reject(new Error("Crypto operation failed or could not be confirmed"));
   });
   worker.postMessage({ profile });
 
-  function request(operation: CryptoOperation): Promise<Uint8Array> {
+  function request(operation: CryptoRequestOperation): Promise<ReplyValue> {
     return new Promise((resolve, reject) => {
+      if ("operationId" in operation && !validOperationId(operation.operationId)) {
+        reject(new Error("Invalid crypto operation ID"));
+        return;
+      }
       if (closed) {
         reject(new Error("Crypto worker unavailable"));
         return;
@@ -63,21 +86,51 @@ export function openCryptoPort(profile: string): CryptoPort {
       try {
         const message: CryptoRequest = { id, operation };
         worker.postMessage(message);
-      } catch (error) {
+      } catch {
         pending.delete(id);
-        reject(error);
+        reject(new Error("Crypto worker unavailable"));
       }
     });
   }
 
+  async function execute(operationId: string, command: CryptoOperation): Promise<Uint8Array> {
+    const result = await request({ name: "execute", operationId, command });
+    if (!(result instanceof Uint8Array)) throw new Error("Unexpected crypto reply");
+    return result;
+  }
+
+  async function recover(operationId: string): Promise<CryptoResult | null> {
+    const result = await request({ name: "recover", operationId });
+    if (result instanceof Uint8Array) throw new Error("Unexpected crypto reply");
+    return result;
+  }
+
   return {
-    keyPackage: () => request({ name: "keyPackage" }),
-    createGroup: (bytes) => request({ name: "createGroup", bytes }),
-    join: async (bytes) => { await request({ name: "join", bytes }); },
-    encrypt: (bytes) => request({ name: "encrypt", bytes }),
-    decrypt: (bytes) => request({ name: "decrypt", bytes }),
-    createCommit: () => request({ name: "createCommit" }),
-    applyCommit: (bytes) => request({ name: "applyCommit", bytes }),
+    keyPackage: (id) => execute(id, { name: "keyPackage" }),
+    createGroup: (id, bytes) => execute(id, { name: "createGroup", bytes }),
+    join: async (id, bytes) => { await execute(id, { name: "join", bytes }); },
+    encrypt: (id, bytes) => execute(id, { name: "encrypt", bytes }),
+    decrypt: (id, bytes) => execute(id, { name: "decrypt", bytes }),
+    createCommit: (id) => execute(id, { name: "createCommit" }),
+    applyCommit: (id, bytes) => execute(id, { name: "applyCommit", bytes }),
+    recover,
+    async confirm(operationId, persistDecryption) {
+      const result = await recover(operationId);
+      if (result?.operation === "decrypt") {
+        if (!persistDecryption) throw new Error("Decryption must be stored before confirmation");
+        try {
+          await persistDecryption(result.bytes);
+        } catch {
+          throw new Error("Unable to store decrypted message");
+        }
+      }
+      await request({ name: "confirm", operationId, requireConfirmed: result === null });
+    },
+    async pendingCommit() {
+      const result = await request({ name: "pendingCommit" });
+      if (result === null || result instanceof Uint8Array) return result;
+      throw new Error("Unexpected crypto reply");
+    },
     close,
   };
 }
