@@ -265,6 +265,12 @@ impl Device {
         });
         Ok(Vec::new())
     }
+
+    pub fn pending_commit(&self) -> Vec<u8> {
+        self.pending
+            .as_ref()
+            .map_or_else(Vec::new, |commit| commit.packet.clone())
+    }
 }
 
 impl Device {
@@ -332,8 +338,10 @@ mod tests {
 
         let initial = alice.create_group(&package).unwrap();
         let mut alice = Device::restore(&alice.snapshot().unwrap()).unwrap();
+        assert_eq!(alice.pending_commit(), initial);
         assert_eq!(alice.group.as_ref().unwrap().epoch().as_u64(), 0);
         let welcome = alice.apply_commit(&initial).unwrap();
+        assert!(alice.pending_commit().is_empty());
         assert!(!welcome.is_empty());
         bob.join(&welcome).unwrap();
 
