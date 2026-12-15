@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { defineConfig, type Plugin } from "vite";
 
@@ -55,6 +56,15 @@ function staticPwa(): Plugin {
 }
 
 export default defineConfig({
-  build: { assetsInlineLimit: 0 },
+  build: {
+    assetsInlineLimit: 0,
+    rolldownOptions: {
+      input: {
+        app: fileURLToPath(new URL("./index.html", import.meta.url)),
+        "message-storage": fileURLToPath(new URL("./src/messages/browser.ts", import.meta.url)),
+      },
+      preserveEntrySignatures: "strict",
+    },
+  },
   plugins: [svelte(), staticPwa()]
 });

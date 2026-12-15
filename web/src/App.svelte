@@ -3,6 +3,7 @@
   import { AuthError, httpAuthApi, type AuthApi } from "./auth";
   import Login from "./Login.svelte";
   import { readLoginHandle, saveLoginHandle } from "./login-store";
+  import { messageStorageEvents } from "./messages/browser";
   import { routeFromHash, routes } from "./routes";
   import { applyTheme, parseTheme, saveTheme, type ThemePreference } from "./theme";
 
@@ -31,6 +32,7 @@
   let handle = $state<string | null>(null);
   let phase = $state<"loading" | "ready" | "busy" | "storage-unavailable">("loading");
   let feedback = $state<Feedback | null>(null);
+  let messageStorageFull = $state(false);
   let session = $state.raw<Session | null>(null);
   let sessionStatus = $state<"checking" | "verified" | "unavailable">("checking");
   let sessionTimer: number | undefined;
@@ -165,10 +167,15 @@
     syncSystemTheme();
     systemTheme.addEventListener("change", syncSystemTheme);
     window.addEventListener("hashchange", navigate);
+    function showStorageNotice() {
+      messageStorageFull = true;
+    }
+    messageStorageEvents.addEventListener("quota", showStorageNotice);
 
     return () => {
       systemTheme.removeEventListener("change", syncSystemTheme);
       window.removeEventListener("hashchange", navigate);
+      messageStorageEvents.removeEventListener("quota", showStorageNotice);
       window.clearTimeout(sessionTimer);
     };
   });
@@ -212,6 +219,9 @@
 
   <main>
     <h1 tabindex="-1" bind:this={heading}>{route.label}</h1>
+    {#if messageStorageFull}
+      <p class="session-status" role="alert">本機訊息儲存空間不足。已儲存的訊息已保留，請釋出空間後重試。</p>
+    {/if}
     {#if isLogin}
       <Login
         ready={phase === "ready"}
