@@ -1,4 +1,4 @@
-use openmls::framing::errors::MessageDecryptionError;
+use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -163,6 +163,7 @@ impl Device {
             .map_err(|_| JsError::new("invalid peer KeyPackage"))?;
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(SUITE)
+            .max_past_epochs(0)
             .use_ratchet_tree_extension(true)
             .build();
         let mut group = MlsGroup::new(
@@ -191,6 +192,7 @@ impl Device {
             return Err(JsError::new("expected a Welcome packet"));
         };
         let config = MlsGroupJoinConfig::builder()
+            .max_past_epochs(0)
             .use_ratchet_tree_extension(true)
             .build();
         let group = StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None)
@@ -312,6 +314,12 @@ impl Device {
             .ok_or(ApplicationFailure::Retry("device has no active group"))?;
         let message = protocol_message(packet, ContentType::Application)
             .map_err(ApplicationFailure::Unreadable)?;
+        if message.epoch() > group.epoch() {
+            return Err(ApplicationFailure::Retry("group needs an epoch update"));
+        }
+        if message.epoch() < group.epoch() {
+            return Err(ApplicationFailure::Unreadable("past epoch is unavailable"));
+        }
         let content = group
             .process_message(&self.provider, message)
             .map_err(classify_application_error)?
@@ -332,10 +340,19 @@ fn classify_application_error<E>(error: ProcessMessageError<E>) -> ApplicationFa
         | ProcessMessageError::UnauthorizedExternalApplicationMessage
         | ProcessMessageError::ValidationError(
             ValidationError::UnencryptedApplicationMessage
+            | ValidationError::WrongGroupId
             | ValidationError::WrongWireFormat
             | ValidationError::NonMemberApplicationMessage
             | ValidationError::UnableToDecrypt(
-                MessageDecryptionError::WrongWireFormat | MessageDecryptionError::MalformedContent,
+                MessageDecryptionError::WrongWireFormat
+                | MessageDecryptionError::MalformedContent
+                | MessageDecryptionError::AeadError
+                | MessageDecryptionError::GenerationOutOfBound
+                | MessageDecryptionError::SecretTreeError(
+                    SecretTreeError::SecretReuseError
+                    | SecretTreeError::TooDistantInThePast
+                    | SecretTreeError::TooDistantInTheFuture,
+                ),
             ),
         ) => ApplicationFailure::Unreadable(MESSAGE),
         _ => ApplicationFailure::Retry(MESSAGE),
@@ -482,6 +499,26 @@ mod tests {
         let (mut alice, _) = pair();
         let (_, mut other) = pair();
         assert_unreadable(&mut alice, &other.encrypt(&[1]).unwrap());
+    }
+
+    #[test]
+    fn missing_state_storage_and_internal_failures_are_retryable() {
+        let mut device = Device::new("alice").unwrap();
+        assert!(matches!(
+            device.decrypt_application(&[0]),
+            Err(ApplicationFailure::Retry(_))
+        ));
+        for error in [
+            ProcessMessageError::StorageError(()),
+            ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+                MessageDecryptionError::SecretTreeError(SecretTreeError::LibraryError),
+            )),
+        ] {
+            assert!(matches!(
+                classify_application_error(error),
+                ApplicationFailure::Retry(_)
+            ));
+        }
     }
 
     #[test]
