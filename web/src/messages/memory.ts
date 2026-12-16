@@ -1,17 +1,19 @@
 import {
-  checkPosition, checkQuery, checkReceivedOperationId, comparePosition, exportData, matchesQuery, messagePage, prepareMessageBatch,
-  sameMessage, validateMessageProfile,
+  checkPosition, checkQuery, checkReceivedOperationId, comparePosition, copyUnreadable, exportData, matchesQuery, messagePage,
+  prepareMessageBatch, sameMessage, sameUnreadable, validateMessageProfile,
 } from "./record";
 import { MessageStorageConflictError } from "./store";
 import type {
   LocalMessage, LocalMessageConflict, LocalReadPosition, MessagePosition, MessageQuery, MessageStore,
-  ReceivedMessageDisposition,
+  ReceivedMessageDisposition, UnreadableDelivery,
 } from "./store";
+
+type DeliveryFailure = LocalMessageConflict | UnreadableDelivery;
 
 export class MemoryMessageStore implements MessageStore {
   private readonly messages = new Map<string, Map<string, LocalMessage>>();
   private readonly reads = new Map<string, Map<string | null, LocalReadPosition>>();
-  private readonly receivedConflicts = new Map<string, Map<string, LocalMessage>>();
+  private readonly failures = new Map<string, Map<string, DeliveryFailure>>();
 
   constructor(private readonly profile: string) {
     validateMessageProfile(profile);
@@ -20,18 +22,18 @@ export class MemoryMessageStore implements MessageStore {
   async putReceived(operationId: string, input: LocalMessage): Promise<ReceivedMessageDisposition> {
     checkReceivedOperationId(operationId);
     const [message] = prepareMessageBatch([input]);
-    const conflicts = this.receivedConflicts.get(message.groupId) ?? new Map<string, LocalMessage>();
-    const previous = conflicts.get(operationId);
+    const failures = this.failures.get(message.groupId) ?? new Map<string, DeliveryFailure>();
+    const previous = failures.get(operationId);
     if (previous) {
-      if (!sameMessage(previous, message)) throw new MessageStorageConflictError();
+      if (!("message" in previous) || !sameMessage(previous.message, message)) throw new MessageStorageConflictError();
       return "conflict";
     }
 
     const group = this.messages.get(message.groupId) ?? new Map<string, LocalMessage>();
     const original = group.get(message.id);
     if (original && !sameMessage(original, message)) {
-      conflicts.set(operationId, message);
-      this.receivedConflicts.set(message.groupId, conflicts);
+      failures.set(operationId, { operationId, message });
+      this.failures.set(message.groupId, failures);
       return "conflict";
     }
     if (!original) {
@@ -42,8 +44,28 @@ export class MemoryMessageStore implements MessageStore {
   }
 
   async conflicts(groupId: string): Promise<LocalMessageConflict[]> {
-    return [...this.receivedConflicts.get(groupId) ?? []]
-      .map(([operationId, message]) => ({ operationId, message: { ...message } }));
+    return [...this.failures.get(groupId)?.values() ?? []]
+      .filter((record) => "message" in record)
+      .map(({ operationId, message }) => ({ operationId, message: { ...message } }));
+  }
+
+  async putUnreadable(input: UnreadableDelivery): Promise<void> {
+    const record = copyUnreadable(input);
+    const { groupId, operationId } = record;
+    const failures = this.failures.get(groupId) ?? new Map<string, DeliveryFailure>();
+    const previous = failures.get(operationId);
+    if (previous) {
+      if ("message" in previous || !sameUnreadable(previous, record)) throw new MessageStorageConflictError();
+      return;
+    }
+    failures.set(operationId, record);
+    this.failures.set(groupId, failures);
+  }
+
+  async unreadable(groupId: string): Promise<UnreadableDelivery[]> {
+    return [...this.failures.get(groupId)?.values() ?? []]
+      .filter((record) => "reason" in record)
+      .map((record) => ({ ...record, bytes: record.bytes.slice() }));
   }
 
   async put(messages: readonly LocalMessage[]): Promise<void> {
@@ -87,19 +109,20 @@ export class MemoryMessageStore implements MessageStore {
   async clearGroup(groupId: string): Promise<void> {
     this.messages.delete(groupId);
     this.reads.delete(groupId);
-    this.receivedConflicts.delete(groupId);
+    this.failures.delete(groupId);
   }
 
   async clear(): Promise<void> {
     this.messages.clear();
     this.reads.clear();
-    this.receivedConflicts.clear();
+    this.failures.clear();
   }
 
   async exportEncrypted(groupId: string, key: CryptoKey) {
     const messages = [...this.messages.get(groupId)?.values() ?? []];
     const group = this.reads.get(groupId);
     const reads = group ? [{ groupId, positions: [...group.values()] }] : [];
-    return exportData(key, this.profile, groupId, messages, reads, await this.conflicts(groupId));
+    const [conflicts, unreadable] = await Promise.all([this.conflicts(groupId), this.unreadable(groupId)]);
+    return exportData(key, this.profile, groupId, messages, reads, conflicts, unreadable);
   }
 }

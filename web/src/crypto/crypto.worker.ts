@@ -1,5 +1,6 @@
-import { receiveOperationPrefix, validOperationId } from "./operation-id";
+import { receiveOperationPrefix, receiveOperationV2Prefix, validOperationId } from "./operation-id";
 import type { CryptoOperation, CryptoReply, CryptoRequest } from "./port";
+import { encodeReceivedDecryption } from "./receive-result";
 import { EncryptedSnapshotStore } from "./storage";
 
 interface MlsDevice {
@@ -8,6 +9,7 @@ interface MlsDevice {
   join(bytes: Uint8Array): void;
   encrypt(bytes: Uint8Array): Uint8Array;
   decrypt(bytes: Uint8Array): Uint8Array;
+  decrypt_received(bytes: Uint8Array): Uint8Array | undefined;
   create_commit(): Uint8Array;
   apply_commit(bytes: Uint8Array): Uint8Array;
   pending_commit(): Uint8Array;
@@ -52,7 +54,7 @@ function loadWasm(): Promise<MlsModule> {
   return wasm;
 }
 
-function invoke(device: MlsDevice, operation: CryptoOperation): Uint8Array {
+function invoke(device: MlsDevice, operation: Exclude<CryptoOperation, { name: "decryptReceived" }>): Uint8Array {
   switch (operation.name) {
     case "keyPackage": return device.key_package();
     case "createGroup": return device.create_group(operation.bytes);
@@ -178,9 +180,12 @@ function start(profile: string) {
         if ("operationId" in operation && !validOperationId(operation.operationId)) {
           return { id, ok: false };
         }
-        if (operation.name === "execute" && operation.operationId.startsWith(receiveOperationPrefix) &&
-            operation.command.name !== "decrypt") {
-          return { id, ok: false };
+        if (operation.name === "execute") {
+          const name = operation.command.name;
+          if (operation.operationId.startsWith(receiveOperationV2Prefix) !== (name === "decryptReceived") ||
+              (operation.operationId.startsWith(receiveOperationPrefix) && name !== "decrypt")) {
+            return { id, ok: false };
+          }
         }
         store ??= await EncryptedSnapshotStore.open(profile);
         if (operation.name === "pendingCommit") {
@@ -188,6 +193,10 @@ function start(profile: string) {
           return { id, ok: true, value: packet?.length ? packet : null };
         }
         if (operation.name === "confirm") {
+          const receive = operation.operationId.startsWith(receiveOperationV2Prefix);
+          if ((operation.received && !receive) || (!operation.received && receive && !operation.requireConfirmed)) {
+            return { id, ok: false };
+          }
           await store.confirm(operation.operationId, operation.requireConfirmed);
           return { id, ok: true, value: null };
         }
@@ -208,11 +217,22 @@ function start(profile: string) {
         const digest = await commandDigest(command);
         if (receipt) {
           if (receipt.operation !== command.name || receipt.digest !== digest) return { id, ok: false };
-          return { id, ok: true, value: receipt.bytes };
+          return { id, ok: true, value: command.name === "decryptReceived" ? null : receipt.bytes };
         }
 
-        const current = await getDevice(store, true);
+        const current = await getDevice(store, command.name !== "decryptReceived");
         if (!current) return { id, ok: false };
+        if (command.name === "decryptReceived") {
+          const plaintext = current.decrypt_received(command.bytes);
+          const result = { id: operationId, receipt: { operation: command.name, digest, bytes: encodeReceivedDecryption(plaintext) } };
+          if (plaintext === undefined) {
+            discardDevice();
+            await store.saveUnreadableResult(result);
+          } else {
+            await store.save(current.snapshot(), result);
+          }
+          return { id, ok: true, value: null };
+        }
         const bytes = invoke(current, command);
         await store.save(current.snapshot(), { id: operationId, receipt: { operation: command.name, digest, bytes } });
         return { id, ok: true, value: bytes };

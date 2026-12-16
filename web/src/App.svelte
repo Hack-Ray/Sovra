@@ -37,6 +37,7 @@
   let feedback = $state<Feedback | null>(null);
   let messageStorageFull = $state(false);
   let messageStorageConflict = $state(false);
+  let unreadableMessage = $state(false);
   let session = $state.raw<Session | null>(null);
   let sessionStatus = $state<"checking" | "verified" | "unavailable">("checking");
   let sessionTimer: number | undefined;
@@ -192,12 +193,17 @@
       messageStorageConflict = true;
     }
     messageStorageEvents.addEventListener("conflict", showConflictNotice);
+    function showUnreadableNotice() {
+      unreadableMessage = true;
+    }
+    messageStorageEvents.addEventListener("unreadable", showUnreadableNotice);
 
     return () => {
       systemTheme.removeEventListener("change", syncSystemTheme);
       window.removeEventListener("hashchange", navigate);
       messageStorageEvents.removeEventListener("quota", showStorageNotice);
       messageStorageEvents.removeEventListener("conflict", showConflictNotice);
+      messageStorageEvents.removeEventListener("unreadable", showUnreadableNotice);
       window.clearTimeout(sessionTimer);
     };
   });
@@ -246,6 +252,9 @@
     {/if}
     {#if messageStorageConflict}
       <p class="session-status" role="alert">有訊息使用了重複的 ID。原訊息已保留，衝突的訊息已另存於此裝置。</p>
+    {/if}
+    {#if unreadableMessage}
+      <p class="session-status" role="alert">有訊息無法讀取。原始資料已加密保留在此裝置。</p>
     {/if}
     {#if isLogin}
       <Login

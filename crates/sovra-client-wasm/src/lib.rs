@@ -1,3 +1,4 @@
+use openmls::framing::errors::{MessageDecryptionError, SecretTreeError};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -45,6 +46,20 @@ pub struct Device {
     group: Option<MlsGroup>,
     pending: Option<Commit>,
     accepted: Option<Commit>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApplicationFailure {
+    Unreadable(&'static str),
+    Retry(&'static str),
+}
+
+impl ApplicationFailure {
+    fn into_js_error(self) -> JsError {
+        match self {
+            Self::Unreadable(message) | Self::Retry(message) => JsError::new(message),
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -148,6 +163,7 @@ impl Device {
             .map_err(|_| JsError::new("invalid peer KeyPackage"))?;
         let config = MlsGroupCreateConfig::builder()
             .ciphersuite(SUITE)
+            .max_past_epochs(0)
             .use_ratchet_tree_extension(true)
             .build();
         let mut group = MlsGroup::new(
@@ -171,10 +187,12 @@ impl Device {
 
     pub fn join(&mut self, packet: &[u8]) -> Result<(), JsError> {
         require_idle(self.group.is_none())?;
-        let MlsMessageBodyIn::Welcome(welcome) = decode(packet)?.extract() else {
+        let MlsMessageBodyIn::Welcome(welcome) = decode(packet).map_err(JsError::new)?.extract()
+        else {
             return Err(JsError::new("expected a Welcome packet"));
         };
         let config = MlsGroupJoinConfig::builder()
+            .max_past_epochs(0)
             .use_ratchet_tree_extension(true)
             .build();
         let group = StagedWelcome::new_from_welcome(&self.provider, &config, welcome, None)
@@ -194,16 +212,15 @@ impl Device {
     }
 
     pub fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>, JsError> {
-        self.require_active_group()?;
-        let group = self.group.as_mut().ok_or_else(no_group)?;
-        let message = protocol_message(packet, ContentType::Application)?;
-        let content = group
-            .process_message(&self.provider, message)
-            .map_err(|_| JsError::new("could not decrypt message"))?
-            .into_content();
-        match content {
-            ProcessedMessageContent::ApplicationMessage(message) => Ok(message.into_bytes()),
-            _ => Err(JsError::new("expected an application message")),
+        self.decrypt_application(packet)
+            .map_err(ApplicationFailure::into_js_error)
+    }
+
+    pub fn decrypt_received(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
+        match self.decrypt_application(packet) {
+            Ok(plaintext) => Ok(Some(plaintext)),
+            Err(ApplicationFailure::Unreadable(_)) => Ok(None),
+            Err(error) => Err(error.into_js_error()),
         }
     }
 
@@ -247,7 +264,7 @@ impl Device {
             }
         }
 
-        let message = protocol_message(packet, ContentType::Commit)?;
+        let message = protocol_message(packet, ContentType::Commit).map_err(JsError::new)?;
         let content = group
             .process_message(&self.provider, message)
             .map_err(|_| JsError::new("could not process commit"))?
@@ -275,14 +292,77 @@ impl Device {
 
 impl Device {
     fn require_active_group(&self) -> Result<(), JsError> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|commit| !commit.welcome.is_empty())
-        {
+        if self.initial_commit_pending() {
             return Err(JsError::new("initial commit is still pending"));
         }
         Ok(())
+    }
+
+    fn initial_commit_pending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|commit| !commit.welcome.is_empty())
+    }
+
+    fn decrypt_application(&mut self, packet: &[u8]) -> Result<Vec<u8>, ApplicationFailure> {
+        if self.initial_commit_pending() {
+            return Err(ApplicationFailure::Retry("initial commit is still pending"));
+        }
+        let group = self
+            .group
+            .as_mut()
+            .ok_or(ApplicationFailure::Retry("device has no active group"))?;
+        let message = protocol_message(packet, ContentType::Application)
+            .map_err(ApplicationFailure::Unreadable)?;
+        if message.epoch() > group.epoch() {
+            return Err(ApplicationFailure::Retry("group needs an epoch update"));
+        }
+        if message.epoch() < group.epoch() {
+            return Err(ApplicationFailure::Unreadable("past epoch is unavailable"));
+        }
+        let content = group
+            .process_message(&self.provider, message)
+            .map_err(classify_application_error)?
+            .into_content();
+        match content {
+            ProcessedMessageContent::ApplicationMessage(message) => Ok(message.into_bytes()),
+            _ => Err(ApplicationFailure::Unreadable(
+                "expected an application message",
+            )),
+        }
+    }
+}
+
+fn classify_application_error<E>(error: ProcessMessageError<E>) -> ApplicationFailure {
+    const MESSAGE: &str = "could not decrypt message";
+    match error {
+        ProcessMessageError::IncompatibleWireFormat
+        | ProcessMessageError::UnauthorizedExternalApplicationMessage
+        | ProcessMessageError::ValidationError(
+            ValidationError::UnencryptedApplicationMessage
+            | ValidationError::WrongGroupId
+            | ValidationError::WrongWireFormat
+            | ValidationError::NonMemberApplicationMessage
+            | ValidationError::InvalidSignature
+            | ValidationError::UnknownMember
+            | ValidationError::CannotDecryptOwnMessage
+            | ValidationError::MissingMembershipTag
+            | ValidationError::InvalidMembershipTag
+            | ValidationError::UnableToDecrypt(
+                MessageDecryptionError::WrongWireFormat
+                | MessageDecryptionError::MalformedContent
+                | MessageDecryptionError::AeadError
+                | MessageDecryptionError::GenerationOutOfBound
+                | MessageDecryptionError::SecretTreeError(
+                    SecretTreeError::SecretReuseError
+                    | SecretTreeError::IndexOutOfBounds
+                    | SecretTreeError::RatchetTooLong
+                    | SecretTreeError::TooDistantInThePast
+                    | SecretTreeError::TooDistantInTheFuture,
+                ),
+            ),
+        ) => ApplicationFailure::Unreadable(MESSAGE),
+        _ => ApplicationFailure::Retry(MESSAGE),
     }
 }
 
@@ -311,16 +391,16 @@ fn encode(message: &MlsMessageOut) -> Result<Vec<u8>, JsError> {
         .map_err(|_| JsError::new("could not serialize MLS message"))
 }
 
-fn decode(packet: &[u8]) -> Result<MlsMessageIn, JsError> {
-    MlsMessageIn::tls_deserialize_exact(packet).map_err(|_| JsError::new("invalid MLS message"))
+fn decode(packet: &[u8]) -> Result<MlsMessageIn, &'static str> {
+    MlsMessageIn::tls_deserialize_exact(packet).map_err(|_| "invalid MLS message")
 }
 
-fn protocol_message(packet: &[u8], expected: ContentType) -> Result<ProtocolMessage, JsError> {
+fn protocol_message(packet: &[u8], expected: ContentType) -> Result<ProtocolMessage, &'static str> {
     let message = decode(packet)?
         .try_into_protocol_message()
-        .map_err(|_| JsError::new("expected an MLS protocol message"))?;
+        .map_err(|_| "expected an MLS protocol message")?;
     if message.content_type() != expected {
-        return Err(JsError::new("unexpected MLS content type"));
+        return Err("unexpected MLS content type");
     }
     Ok(message)
 }
@@ -371,5 +451,134 @@ mod tests {
         let ciphertext = bob.encrypt(b"new epoch").unwrap();
         assert_eq!(alice.decrypt(&ciphertext).unwrap(), b"new epoch");
         alice.create_commit().unwrap();
+    }
+
+    fn pair() -> (Device, Device) {
+        let mut alice = Device::new("alice").unwrap();
+        let mut bob = Device::new("bob").unwrap();
+        let initial = alice.create_group(&bob.key_package().unwrap()).unwrap();
+        bob.join(&alice.apply_commit(&initial).unwrap()).unwrap();
+        (alice, bob)
+    }
+
+    fn assert_unreadable(receiver: &mut Device, packet: &[u8]) {
+        let before = receiver.snapshot().unwrap();
+        assert!(matches!(
+            receiver.decrypt_application(packet),
+            Err(ApplicationFailure::Unreadable(_))
+        ));
+        assert!(receiver.snapshot().unwrap() == before);
+    }
+
+    #[test]
+    fn late_messages_are_unreadable_after_one_or_more_commits() {
+        let (mut alice, mut bob) = pair();
+        let late = bob.encrypt(&[1]).unwrap();
+        for _ in 0..2 {
+            let commit = alice.create_commit().unwrap();
+            alice.apply_commit(&commit).unwrap();
+            bob.apply_commit(&commit).unwrap();
+            assert_unreadable(&mut alice, &late);
+        }
+    }
+
+    #[test]
+    fn failed_authentication_keeps_the_committed_snapshot() {
+        let (mut alice, mut bob) = pair();
+        let original = bob.encrypt(&[1]).unwrap();
+        let mut damaged = original.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_unreadable(&mut alice, &damaged);
+        let mut restored = Device::restore(&alice.snapshot().unwrap()).unwrap();
+        assert!(restored.decrypt_received(&original).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_reused_generation_is_unreadable() {
+        let (mut alice, mut bob) = pair();
+        let packet = bob.encrypt(&[1]).unwrap();
+        assert!(alice.decrypt_received(&packet).unwrap().is_some());
+        assert_unreadable(&mut alice, &packet);
+    }
+
+    #[test]
+    fn a_different_group_at_the_same_epoch_is_unreadable() {
+        let (mut alice, _) = pair();
+        let (_, mut other) = pair();
+        assert_unreadable(&mut alice, &other.encrypt(&[1]).unwrap());
+    }
+
+    #[test]
+    fn invalid_authentication_and_sender_errors_are_unreadable() {
+        for error in [
+            ValidationError::InvalidSignature,
+            ValidationError::UnknownMember,
+            ValidationError::CannotDecryptOwnMessage,
+            ValidationError::MissingMembershipTag,
+            ValidationError::InvalidMembershipTag,
+            ValidationError::UnableToDecrypt(MessageDecryptionError::SecretTreeError(
+                SecretTreeError::IndexOutOfBounds,
+            )),
+            ValidationError::UnableToDecrypt(MessageDecryptionError::SecretTreeError(
+                SecretTreeError::RatchetTooLong,
+            )),
+        ] {
+            assert!(matches!(
+                classify_application_error::<()>(ProcessMessageError::ValidationError(error)),
+                ApplicationFailure::Unreadable(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn own_leaf_keeps_the_snapshot_and_allows_the_next_delivery() {
+        let (mut alice, mut bob) = pair();
+        let own = alice.encrypt(&[1]).unwrap();
+        assert_unreadable(&mut alice, &own);
+        let next = bob.encrypt(&[2]).unwrap();
+        assert!(alice.decrypt_received(&next).unwrap() == Some(vec![2]));
+    }
+
+    #[test]
+    fn missing_state_storage_and_internal_failures_are_retryable() {
+        let mut device = Device::new("alice").unwrap();
+        assert!(matches!(
+            device.decrypt_application(&[0]),
+            Err(ApplicationFailure::Retry(_))
+        ));
+        for error in [
+            ProcessMessageError::StorageError(()),
+            ProcessMessageError::ValidationError(ValidationError::UnableToDecrypt(
+                MessageDecryptionError::SecretTreeError(SecretTreeError::LibraryError),
+            )),
+        ] {
+            assert!(matches!(
+                classify_application_error(error),
+                ApplicationFailure::Retry(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn receive_rejects_malformed_packets_but_can_retry_after_an_epoch_update() {
+        let (mut alice, mut bob) = pair();
+        assert_unreadable(&mut alice, &[0]);
+
+        let accepted = bob.create_commit().unwrap();
+        bob.apply_commit(&accepted).unwrap();
+        assert_eq!(alice.decrypt_received(&accepted).unwrap(), None);
+
+        let next = bob.encrypt(b"new epoch").unwrap();
+        let before = alice.snapshot().unwrap();
+        assert!(matches!(
+            alice.decrypt_application(&next),
+            Err(ApplicationFailure::Retry(_))
+        ));
+        assert!(alice.snapshot().unwrap() == before);
+        alice.apply_commit(&accepted).unwrap();
+        assert_eq!(
+            alice.decrypt_received(&next).unwrap(),
+            Some(b"new epoch".to_vec())
+        );
     }
 }
