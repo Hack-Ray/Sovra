@@ -502,6 +502,37 @@ mod tests {
     }
 
     #[test]
+    fn invalid_authentication_and_sender_errors_are_unreadable() {
+        for error in [
+            ValidationError::InvalidSignature,
+            ValidationError::UnknownMember,
+            ValidationError::CannotDecryptOwnMessage,
+            ValidationError::MissingMembershipTag,
+            ValidationError::InvalidMembershipTag,
+            ValidationError::UnableToDecrypt(MessageDecryptionError::SecretTreeError(
+                SecretTreeError::IndexOutOfBounds,
+            )),
+            ValidationError::UnableToDecrypt(MessageDecryptionError::SecretTreeError(
+                SecretTreeError::RatchetTooLong,
+            )),
+        ] {
+            assert!(matches!(
+                classify_application_error::<()>(ProcessMessageError::ValidationError(error)),
+                ApplicationFailure::Unreadable(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn own_leaf_keeps_the_snapshot_and_allows_the_next_delivery() {
+        let (mut alice, mut bob) = pair();
+        let own = alice.encrypt(&[1]).unwrap();
+        assert_unreadable(&mut alice, &own);
+        let next = bob.encrypt(&[2]).unwrap();
+        assert!(alice.decrypt_received(&next).unwrap() == Some(vec![2]));
+    }
+
+    #[test]
     fn missing_state_storage_and_internal_failures_are_retryable() {
         let mut device = Device::new("alice").unwrap();
         assert!(matches!(

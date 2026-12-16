@@ -461,6 +461,7 @@ test("格式不符和永久無法解密的遞送先加密留存，再確認並�
     const truncated = [0];
     const damaged = await encryptTextMessage(bob, entry, "驗證失敗", 2);
     damaged[damaged.length - 1] ^= 1;
+    const own = await encryptTextMessage(alice, entry, "自己的遞送", 3);
     const expected = { text: "下一筆合法訊息", time: 1741796257000, threadId: "encrypted-thread" };
     const valid = await encryptTextMessage(bob, entry, expected.text, expected.time, expected.threadId);
     const result = await alice.port.evaluate(async (port, { entry, packets, payloads }) => {
@@ -515,18 +516,18 @@ test("格式不符和永久無法解密的遞送先加密留存，再確認並�
       }
     }, {
       entry, payloads: [invalidUtf8, [...new TextEncoder().encode(unsupported)]],
-      packets: [malformed, unsupportedVersion, truncated, late, damaged, malformed, valid],
+      packets: [malformed, unsupportedVersion, truncated, late, damaged, malformed, own, valid],
     });
-    expect(result.outcomes).toEqual([...Array(6).fill("unreadable"), "stored"]);
-    expect(result.confirmed).toEqual(Array(7).fill(true));
+    expect(result.outcomes).toEqual([...Array(7).fill("unreadable"), "stored"]);
+    expect(result.confirmed).toEqual(Array(8).fill(true));
     expect(result.replay).toBe("already-confirmed");
-    expect(result.archive).toEqual(Array(6).fill(true));
-    expect(result.recordCount).toBe(6);
+    expect(result.archive).toEqual(Array(7).fill(true));
+    expect(result.recordCount).toBe(7);
     expect(result.rawStored).not.toContain("待保留的不支援格式");
     expect(result.rawStored).not.toContain('"bytes"');
     expect(result.encrypted).toBe(true);
     expect(result.messages).toEqual([{
-      ...expected, groupId: "receive-unreadable-group", id: "7", senderId: "peer",
+      ...expected, groupId: "receive-unreadable-group", id: "8", senderId: "peer",
     }]);
     expect(result.envelopeKeys).toEqual(["ciphertext", "groupId", "id", "senderId", "seq"]);
     expect(result.sameOperation).toBe(true);
