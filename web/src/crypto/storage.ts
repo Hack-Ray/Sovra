@@ -44,6 +44,7 @@ function isOperation(value: unknown): value is OperationReceipt["operation"] {
     case "join":
     case "encrypt":
     case "decrypt":
+    case "decryptReceived":
     case "createCommit":
     case "applyCommit":
       return true;
@@ -217,6 +218,20 @@ export class EncryptedSnapshotStore {
     }
     await completed;
     this.hasSnapshot = true;
+  }
+
+  async saveUnreadableResult(result: PendingResult): Promise<void> {
+    const stored = await this.read();
+    if (!stored) throw new Error("MLS snapshot storage is missing");
+    const receipt = await encrypt(stored.key, this.resultAdditionalData(result.id), encodeReceipt(result.receipt));
+    const transaction = this.database.transaction("results", "readwrite", { durability: "strict" });
+    const completed = transactionComplete(transaction);
+    try {
+      transaction.objectStore("results").add(receipt, [this.profile, result.id]);
+    } catch {
+      transaction.abort();
+    }
+    await completed;
   }
 
   async confirm(id: string, requireConfirmed: boolean): Promise<void> {

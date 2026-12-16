@@ -1,11 +1,12 @@
 import {
-  checkPosition, checkQuery, checkReceivedOperationId, comparePosition, exportData, matchesQuery, messageDatabaseName, messagePage,
-  prepareMessageBatch, sameMessage, seal, unseal, validateMessageProfile, type ReadPositions, type SealedRecord,
+  checkPosition, checkQuery, checkReceivedOperationId, comparePosition, copyUnreadable, exportData, matchesQuery,
+  messageDatabaseName, messagePage, prepareMessageBatch, sameMessage, sameUnreadable, seal, sealBytes, unseal, unsealBytes,
+  validateMessageProfile, type ReadPositions, type SealedRecord,
 } from "./record";
 import {
   MessageStorageConflictError, MessageStorageQuotaError, type LocalMessage, type LocalMessageConflict,
   type LocalReadPosition, type MessagePage, type MessagePosition, type MessageQuery, type MessageStore,
-  type ReceivedMessageDisposition,
+  type ReceivedMessageDisposition, type UnreadableDelivery,
 } from "./store";
 
 const chronological = "chronological";
@@ -16,7 +17,10 @@ const groupClear = "clear-group";
 type MessageRecord = SealedRecord & Pick<LocalMessage, "groupId" | "id" | "time">;
 type MessageContents = Pick<LocalMessage, "senderId" | "text" | "threadId">;
 type ReadRecord = SealedRecord & { groupId: string };
-type ConflictRecord = SealedRecord & { groupId: string; operationId: string };
+type DeliveryFailureKey = Pick<UnreadableDelivery, "groupId" | "operationId">;
+type ConflictRecord = SealedRecord & DeliveryFailureKey & { kind?: undefined };
+type UnreadableRecord = SealedRecord & DeliveryFailureKey & { kind: "unreadable" };
+type DeliveryFailureRecord = ConflictRecord | UnreadableRecord;
 
 function result<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -76,6 +80,10 @@ export class IndexedDbMessageStore implements MessageStore {
 
   private conflictScope(groupId: string, operationId: string): string {
     return JSON.stringify(["sovra-messages", 2, this.profile, "conflict", groupId, operationId]);
+  }
+
+  private unreadableScope({ groupId, operationId }: DeliveryFailureKey): string {
+    return JSON.stringify(["sovra-messages", 2, this.profile, "unreadable", groupId, operationId]);
   }
 
   private async reportQuota<T>(operation: () => Promise<T>): Promise<T> {
@@ -231,7 +239,7 @@ export class IndexedDbMessageStore implements MessageStore {
 
     const readCandidates = (tx: IDBTransaction) => Promise.all([
       result<MessageRecord | undefined>(tx.objectStore("messages").get([groupId, id])),
-      result<ConflictRecord | undefined>(tx.objectStore("conflicts").get([groupId, operationId])),
+      result<DeliveryFailureRecord | undefined>(tx.objectStore("conflicts").get([groupId, operationId])),
     ]);
 
     return this.reportQuota(async () => {
@@ -241,7 +249,8 @@ export class IndexedDbMessageStore implements MessageStore {
 
       for (;;) {
         const [original, conflict] = await this.transact(stores, "readonly", readCandidates, db);
-        if (conflict && !sameMessage(message, await unseal<LocalMessage>(key, scope, conflict))) {
+        if (conflict && (conflict.kind !== undefined ||
+          !sameMessage(message, await unseal<LocalMessage>(key, scope, conflict)))) {
           throw new MessageStorageConflictError();
         }
         const conflictsWithOriginal = !conflict && original && !sameMessage(message, await this.decodeMessage(key, original));
@@ -265,18 +274,76 @@ export class IndexedDbMessageStore implements MessageStore {
   }
 
   async conflicts(groupId: string): Promise<LocalMessageConflict[]> {
-    const range = IDBKeyRange.bound([groupId], [groupId, []]);
-    const records = await this.transact(["conflicts"], "readonly", (tx) =>
-      result<ConflictRecord[]>(tx.objectStore("conflicts").getAll(range)));
+    const records = (await this.readDeliveryFailures(groupId)).filter((record) => record.kind === undefined);
     if (!records.length) return [];
     const key = await this.contentKey();
     return Promise.all(records.map((record) => this.decodeConflict(key, record)));
+  }
+
+  async putUnreadable(input: UnreadableDelivery): Promise<void> {
+    const delivery = copyUnreadable(input);
+    const { groupId, operationId, bytes, reason } = delivery;
+    const scope = this.unreadableScope(delivery);
+    const slots = [globalClear, [groupClear, groupId]];
+    const load = (tx: IDBTransaction): Promise<DeliveryFailureRecord | undefined> =>
+      result(tx.objectStore("conflicts").get([groupId, operationId]));
+    this.requestPersistence();
+
+    await this.reportQuota(async () => {
+      const db = await this.open();
+      const generations = await this.transact(["keys"], "readonly", (tx) => readGenerations(tx, slots), db);
+      const key = await this.contentKey();
+      for (;;) {
+        const previous = await this.transact(["conflicts"], "readonly", load, db);
+        if (previous && (previous.kind !== "unreadable" ||
+          !sameUnreadable(delivery, await this.decodeUnreadable(key, previous)))) {
+          throw new MessageStorageConflictError();
+        }
+
+        let created: UnreadableRecord | undefined;
+        if (!previous) {
+          const payload = new Uint8Array(bytes.length + 1);
+          payload[0] = reason === "format" ? 0 : 1;
+          payload.set(bytes, 1);
+          created = { groupId, operationId, kind: "unreadable", ...await sealBytes(key, scope, payload) };
+        }
+
+        const saved = await this.transact(["conflicts", "keys"], "readwrite", async (tx) => {
+          await verifyGenerations(tx, slots, generations);
+          if (!sameRevision(previous, await load(tx))) return false;
+          if (created) await result(tx.objectStore("conflicts").add(created));
+          return true;
+        }, db);
+        if (saved) return;
+      }
+    });
+  }
+
+  async unreadable(groupId: string): Promise<UnreadableDelivery[]> {
+    const records = (await this.readDeliveryFailures(groupId)).filter((record) => record.kind === "unreadable");
+    if (!records.length) return [];
+    const key = await this.contentKey();
+    return Promise.all(records.map((record) => this.decodeUnreadable(key, record)));
+  }
+
+  private readDeliveryFailures(groupId: string): Promise<DeliveryFailureRecord[]> {
+    const range = IDBKeyRange.bound([groupId], [groupId, []]);
+    return this.transact(["conflicts"], "readonly", (tx) =>
+      result<DeliveryFailureRecord[]>(tx.objectStore("conflicts").getAll(range)));
   }
 
   private async decodeConflict(key: CryptoKey, record: ConflictRecord): Promise<LocalMessageConflict> {
     const { groupId, operationId } = record;
     const message = await unseal<LocalMessage>(key, this.conflictScope(groupId, operationId), record);
     return { operationId, message };
+  }
+
+  private async decodeUnreadable(key: CryptoKey, record: UnreadableRecord): Promise<UnreadableDelivery> {
+    const { groupId, operationId } = record;
+    const payload = new Uint8Array(await unsealBytes(key, this.unreadableScope(record), record));
+    const tag = payload[0];
+    if (tag !== 0 && tag !== 1) throw new Error("Invalid unreadable message record");
+    return { groupId, operationId, reason: tag === 0 ? "format" : "mls", bytes: payload.subarray(1) };
   }
 
   private async encodeMessage(key: CryptoKey, message: LocalMessage): Promise<MessageRecord> {
@@ -392,19 +459,20 @@ export class IndexedDbMessageStore implements MessageStore {
 
   async exportEncrypted(groupId: string, backupKey: CryptoKey) {
     const range = IDBKeyRange.bound([groupId], [groupId, []]);
-    const [records, read, conflicts] = await this.transact(["messages", "reads", "conflicts"], "readonly", (tx) => Promise.all([
+    const [records, read, failures] = await this.transact(["messages", "reads", "conflicts"], "readonly", (tx) => Promise.all([
       result<MessageRecord[]>(tx.objectStore("messages").getAll(range)),
       result<ReadRecord | undefined>(tx.objectStore("reads").get(groupId)),
-      result<ConflictRecord[]>(tx.objectStore("conflicts").getAll(range)),
+      result<DeliveryFailureRecord[]>(tx.objectStore("conflicts").getAll(range)),
     ]));
-    if (!records.length && !read && !conflicts.length) return exportData(backupKey, this.profile, groupId, [], []);
+    if (!records.length && !read && !failures.length) return exportData(backupKey, this.profile, groupId, [], []);
     const key = await this.contentKey();
-    const [messages, reads, decodedConflicts] = await Promise.all([
+    const [messages, reads, conflicts, unreadable] = await Promise.all([
       Promise.all(records.map((record) => this.decodeMessage(key, record))),
       read ? unseal<LocalReadPosition[]>(key, this.readScope(groupId), read) : undefined,
-      Promise.all(conflicts.map((record) => this.decodeConflict(key, record))),
+      Promise.all(failures.filter((record) => record.kind === undefined).map((record) => this.decodeConflict(key, record))),
+      Promise.all(failures.filter((record) => record.kind === "unreadable").map((record) => this.decodeUnreadable(key, record))),
     ]);
     const positions: ReadPositions[] = reads ? [{ groupId, positions: reads }] : [];
-    return exportData(backupKey, this.profile, groupId, messages, positions, decodedConflicts);
+    return exportData(backupKey, this.profile, groupId, messages, positions, conflicts, unreadable);
   }
 }

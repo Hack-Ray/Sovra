@@ -1,4 +1,7 @@
 import { validOperationId } from "./operation-id";
+import { decodeReceivedDecryption, type ReceivedDecryption } from "./receive-result";
+
+export type { ReceivedDecryption } from "./receive-result";
 
 export interface CryptoResult {
   operation: CryptoOperation["name"];
@@ -11,25 +14,28 @@ export interface CryptoPort {
   join(id: string, welcome: Uint8Array): Promise<void>;
   encrypt(id: string, plaintext: Uint8Array): Promise<Uint8Array>;
   decrypt(id: string, ciphertext: Uint8Array): Promise<Uint8Array>;
+  decryptReceived(id: string, ciphertext: Uint8Array): Promise<void>;
   createCommit(id: string): Promise<Uint8Array>;
   applyCommit(id: string, accepted: Uint8Array): Promise<Uint8Array>;
   recover(id: string): Promise<CryptoResult | null>;
   isConfirmed(id: string): Promise<boolean>;
   /** For decrypt, the callback must durably write to MessageStore before returning. */
   confirm(id: string, persistDecryption?: (plaintext: Uint8Array) => Promise<void>): Promise<void>;
+  confirmReceived(id: string, persist: (result: ReceivedDecryption) => Promise<void>): Promise<void>;
   pendingCommit(): Promise<Uint8Array | null>;
   close(): void;
 }
 
 export type CryptoOperation =
   | { name: "keyPackage" | "createCommit" }
+  | { name: "decryptReceived"; bytes: Uint8Array }
   | { name: "createGroup" | "join" | "encrypt" | "decrypt" | "applyCommit"; bytes: Uint8Array };
 
 export type CryptoRequestOperation =
   | { name: "execute"; operationId: string; command: CryptoOperation }
   | { name: "recover"; operationId: string }
   | { name: "isConfirmed"; operationId: string }
-  | { name: "confirm"; operationId: string; requireConfirmed: boolean }
+  | { name: "confirm"; operationId: string; requireConfirmed: boolean; received?: true }
   | { name: "pendingCommit" };
 
 export interface CryptoRequest {
@@ -113,6 +119,10 @@ export function openCryptoPort(profile: string): CryptoPort {
     join: async (id, bytes) => { await execute(id, { name: "join", bytes }); },
     encrypt: (id, bytes) => execute(id, { name: "encrypt", bytes }),
     decrypt: (id, bytes) => execute(id, { name: "decrypt", bytes }),
+    async decryptReceived(operationId, bytes) {
+      const result = await request({ name: "execute", operationId, command: { name: "decryptReceived", bytes } });
+      if (result !== null) throw new Error("Unexpected crypto reply");
+    },
     createCommit: (id) => execute(id, { name: "createCommit" }),
     applyCommit: (id, bytes) => execute(id, { name: "applyCommit", bytes }),
     recover,
@@ -123,6 +133,9 @@ export function openCryptoPort(profile: string): CryptoPort {
     },
     async confirm(operationId, persistDecryption) {
       const result = await recover(operationId);
+      if (result?.operation === "decryptReceived") {
+        throw new Error("Received decryption requires receive confirmation");
+      }
       if (result?.operation === "decrypt") {
         if (!persistDecryption) throw new Error("Decryption must be stored before confirmation");
         try {
@@ -132,6 +145,19 @@ export function openCryptoPort(profile: string): CryptoPort {
         }
       }
       await request({ name: "confirm", operationId, requireConfirmed: result === null });
+    },
+    async confirmReceived(operationId, persist) {
+      const result = await recover(operationId);
+      if (result) {
+        if (result.operation !== "decryptReceived") throw new Error("Unexpected crypto reply");
+        const decrypted = decodeReceivedDecryption(result.bytes);
+        try {
+          await persist(decrypted);
+        } catch {
+          throw new Error("Unable to store received message");
+        }
+      }
+      await request({ name: "confirm", operationId, requireConfirmed: result === null, received: true });
     },
     async pendingCommit() {
       const result = await request({ name: "pendingCommit" });

@@ -1,3 +1,4 @@
+use openmls::framing::errors::MessageDecryptionError;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;
@@ -45,6 +46,20 @@ pub struct Device {
     group: Option<MlsGroup>,
     pending: Option<Commit>,
     accepted: Option<Commit>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ApplicationFailure {
+    Unreadable(&'static str),
+    Retry(&'static str),
+}
+
+impl ApplicationFailure {
+    fn into_js_error(self) -> JsError {
+        match self {
+            Self::Unreadable(message) | Self::Retry(message) => JsError::new(message),
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -171,7 +186,8 @@ impl Device {
 
     pub fn join(&mut self, packet: &[u8]) -> Result<(), JsError> {
         require_idle(self.group.is_none())?;
-        let MlsMessageBodyIn::Welcome(welcome) = decode(packet)?.extract() else {
+        let MlsMessageBodyIn::Welcome(welcome) = decode(packet).map_err(JsError::new)?.extract()
+        else {
             return Err(JsError::new("expected a Welcome packet"));
         };
         let config = MlsGroupJoinConfig::builder()
@@ -194,16 +210,15 @@ impl Device {
     }
 
     pub fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>, JsError> {
-        self.require_active_group()?;
-        let group = self.group.as_mut().ok_or_else(no_group)?;
-        let message = protocol_message(packet, ContentType::Application)?;
-        let content = group
-            .process_message(&self.provider, message)
-            .map_err(|_| JsError::new("could not decrypt message"))?
-            .into_content();
-        match content {
-            ProcessedMessageContent::ApplicationMessage(message) => Ok(message.into_bytes()),
-            _ => Err(JsError::new("expected an application message")),
+        self.decrypt_application(packet)
+            .map_err(ApplicationFailure::into_js_error)
+    }
+
+    pub fn decrypt_received(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
+        match self.decrypt_application(packet) {
+            Ok(plaintext) => Ok(Some(plaintext)),
+            Err(ApplicationFailure::Unreadable(_)) => Ok(None),
+            Err(error) => Err(error.into_js_error()),
         }
     }
 
@@ -247,7 +262,7 @@ impl Device {
             }
         }
 
-        let message = protocol_message(packet, ContentType::Commit)?;
+        let message = protocol_message(packet, ContentType::Commit).map_err(JsError::new)?;
         let content = group
             .process_message(&self.provider, message)
             .map_err(|_| JsError::new("could not process commit"))?
@@ -275,14 +290,55 @@ impl Device {
 
 impl Device {
     fn require_active_group(&self) -> Result<(), JsError> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|commit| !commit.welcome.is_empty())
-        {
+        if self.initial_commit_pending() {
             return Err(JsError::new("initial commit is still pending"));
         }
         Ok(())
+    }
+
+    fn initial_commit_pending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|commit| !commit.welcome.is_empty())
+    }
+
+    fn decrypt_application(&mut self, packet: &[u8]) -> Result<Vec<u8>, ApplicationFailure> {
+        if self.initial_commit_pending() {
+            return Err(ApplicationFailure::Retry("initial commit is still pending"));
+        }
+        let group = self
+            .group
+            .as_mut()
+            .ok_or(ApplicationFailure::Retry("device has no active group"))?;
+        let message = protocol_message(packet, ContentType::Application)
+            .map_err(ApplicationFailure::Unreadable)?;
+        let content = group
+            .process_message(&self.provider, message)
+            .map_err(classify_application_error)?
+            .into_content();
+        match content {
+            ProcessedMessageContent::ApplicationMessage(message) => Ok(message.into_bytes()),
+            _ => Err(ApplicationFailure::Unreadable(
+                "expected an application message",
+            )),
+        }
+    }
+}
+
+fn classify_application_error<E>(error: ProcessMessageError<E>) -> ApplicationFailure {
+    const MESSAGE: &str = "could not decrypt message";
+    match error {
+        ProcessMessageError::IncompatibleWireFormat
+        | ProcessMessageError::UnauthorizedExternalApplicationMessage
+        | ProcessMessageError::ValidationError(
+            ValidationError::UnencryptedApplicationMessage
+            | ValidationError::WrongWireFormat
+            | ValidationError::NonMemberApplicationMessage
+            | ValidationError::UnableToDecrypt(
+                MessageDecryptionError::WrongWireFormat | MessageDecryptionError::MalformedContent,
+            ),
+        ) => ApplicationFailure::Unreadable(MESSAGE),
+        _ => ApplicationFailure::Retry(MESSAGE),
     }
 }
 
@@ -311,16 +367,16 @@ fn encode(message: &MlsMessageOut) -> Result<Vec<u8>, JsError> {
         .map_err(|_| JsError::new("could not serialize MLS message"))
 }
 
-fn decode(packet: &[u8]) -> Result<MlsMessageIn, JsError> {
-    MlsMessageIn::tls_deserialize_exact(packet).map_err(|_| JsError::new("invalid MLS message"))
+fn decode(packet: &[u8]) -> Result<MlsMessageIn, &'static str> {
+    MlsMessageIn::tls_deserialize_exact(packet).map_err(|_| "invalid MLS message")
 }
 
-fn protocol_message(packet: &[u8], expected: ContentType) -> Result<ProtocolMessage, JsError> {
+fn protocol_message(packet: &[u8], expected: ContentType) -> Result<ProtocolMessage, &'static str> {
     let message = decode(packet)?
         .try_into_protocol_message()
-        .map_err(|_| JsError::new("expected an MLS protocol message"))?;
+        .map_err(|_| "expected an MLS protocol message")?;
     if message.content_type() != expected {
-        return Err(JsError::new("unexpected MLS content type"));
+        return Err("unexpected MLS content type");
     }
     Ok(message)
 }
@@ -371,5 +427,32 @@ mod tests {
         let ciphertext = bob.encrypt(b"new epoch").unwrap();
         assert_eq!(alice.decrypt(&ciphertext).unwrap(), b"new epoch");
         alice.create_commit().unwrap();
+    }
+
+    #[test]
+    fn receive_rejects_malformed_packets_but_can_retry_after_an_epoch_update() {
+        let mut alice = Device::new("alice").unwrap();
+        let mut bob = Device::new("bob").unwrap();
+        let initial = alice.create_group(&bob.key_package().unwrap()).unwrap();
+        bob.join(&alice.apply_commit(&initial).unwrap()).unwrap();
+
+        let snapshot = alice.snapshot().unwrap();
+        assert_eq!(alice.decrypt_received(&[0]).unwrap(), None);
+        assert_eq!(alice.snapshot().unwrap(), snapshot);
+
+        let accepted = bob.create_commit().unwrap();
+        bob.apply_commit(&accepted).unwrap();
+        assert_eq!(alice.decrypt_received(&accepted).unwrap(), None);
+
+        let next = bob.encrypt(b"new epoch").unwrap();
+        assert!(matches!(
+            alice.decrypt_application(&next),
+            Err(ApplicationFailure::Retry(_))
+        ));
+        alice.apply_commit(&accepted).unwrap();
+        assert_eq!(
+            alice.decrypt_received(&next).unwrap(),
+            Some(b"new epoch".to_vec())
+        );
     }
 }

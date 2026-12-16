@@ -15,6 +15,13 @@ export interface LocalMessageConflict {
   message: LocalMessage;
 }
 
+export interface UnreadableDelivery {
+  groupId: string;
+  operationId: string;
+  reason: "format" | "mls";
+  bytes: Uint8Array;
+}
+
 export type ReceivedMessageDisposition = "stored" | "conflict";
 
 export interface MessagePage {
@@ -50,6 +57,8 @@ export interface MessageStore {
   put(messages: readonly LocalMessage[]): Promise<void>;
   putReceived(operationId: string, message: LocalMessage): Promise<ReceivedMessageDisposition>;
   conflicts(groupId: string): Promise<LocalMessageConflict[]>;
+  putUnreadable(record: UnreadableDelivery): Promise<void>;
+  unreadable(groupId: string): Promise<UnreadableDelivery[]>;
   page(groupId: string, query: MessageQuery): Promise<MessagePage>;
   readPosition(groupId: string, threadId: string | null): Promise<MessagePosition | null>;
   markRead(groupId: string, position: LocalReadPosition): Promise<void>;

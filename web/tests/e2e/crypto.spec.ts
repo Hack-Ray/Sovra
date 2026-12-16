@@ -1,6 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { expect, test, type Browser, type BrowserContext, type BrowserContextOptions, type JSHandle, type Page } from "@playwright/test";
 import type { CryptoPort } from "../../src/crypto/port";
+import type { MessageDelivery } from "../../src/messages/browser";
 
 test.use({ serviceWorkers: "block" });
 
@@ -268,14 +269,22 @@ async function messageStorageEntry(): Promise<string> {
   return entry;
 }
 
+function encryptTextMessage(tab: Tab, entry: string, text: string, time: number, threadId: string | null = null) {
+  return tab.port.evaluate(async (port, { entry, text, time, threadId }) => {
+    const { encodeTextMessage } =
+      await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
+    return Array.from(await port.encrypt(crypto.randomUUID(), encodeTextMessage({ text, time, threadId })));
+  }, { entry, text, time, threadId });
+}
+
 test("同一訊息 ID 的衝突另存並顯示提示，後續遞送仍能確認", async ({
   browser, baseURL, viewport, isMobile, hasTouch,
 }) => {
   const entry = await messageStorageEntry();
   await withPair(browser, { baseURL, viewport, isMobile, hasTouch }, async ({ alice, bob }) => {
-    const original = await encrypt(bob, "原始訊息");
-    const duplicate = await encrypt(bob, "\uFEFF同 ID 的另一則訊息");
-    const following = await encrypt(bob, "後續訊息");
+    const original = await encryptTextMessage(bob, entry, "原始訊息", 1);
+    const duplicate = await encryptTextMessage(bob, entry, "\uFEFF同 ID 的另一則訊息", 2);
+    const following = await encryptTextMessage(bob, entry, "後續訊息", 3);
     const groupId = "receive-conflicts";
     const profile = "conflict-receiver";
     const received = await alice.port.evaluate(async (port, { entry, original, duplicate, following, groupId, profile }) => {
@@ -283,41 +292,39 @@ test("同一訊息 ID 的衝突另存並顯示提示，後續遞送仍能確認"
         await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
       const store = openMessageStore(profile);
       const delivery = (seq: bigint, packet: number[], id: string) => ({
-        seq, ciphertext: Uint8Array.from(packet), id, groupId, time: Number(seq),
-        threadId: null, senderId: "device-receive-conflicts",
+        seq, ciphertext: Uint8Array.from(packet), id, groupId, senderId: "device-receive-conflicts",
       });
       const conflict = delivery(2n, duplicate, "same");
       const next = delivery(3n, following, "next");
       const first = await receiveMessage(port, store, delivery(1n, original, "same"));
       const conflictOperationId = await receiveOperationId(conflict);
-      await port.decrypt(conflictOperationId, conflict.ciphertext);
-      const { id, groupId: conflictGroup, time, threadId, senderId } = conflict;
+      await port.decryptReceived(conflictOperationId, conflict.ciphertext);
+      const { id, groupId: conflictGroup, senderId } = conflict;
       let originalFlowRejected = false;
       try {
-        await port.confirm(conflictOperationId, async (plaintext) => {
-          await store.put([{
-            id, groupId: conflictGroup, time, threadId, senderId,
-            text: new TextDecoder().decode(plaintext),
-          }]);
+        await port.confirmReceived(conflictOperationId, async () => {
+          await store.put([{ id, groupId: conflictGroup, time: 2, threadId: null, senderId, text: "同 ID 的另一則訊息" }]);
         });
       } catch {
         originalFlowRejected = true;
       }
-      const originalFlowPending = (await port.recover(conflictOperationId))?.operation;
+      const originalFlowPending = (await port.recover(conflictOperationId)) !== null && !(await port.isConfirmed(conflictOperationId));
       const outcomes = [
         first,
         await receiveMessage(port, store, conflict),
         await receiveMessage(port, store, conflict),
         await receiveMessage(port, store, next),
       ];
-      await port.confirm(conflictOperationId);
-      await port.confirm(await receiveOperationId(next));
-      return { originalFlowRejected, originalFlowPending, outcomes };
+      const confirmed = await Promise.all([
+        port.isConfirmed(conflictOperationId), port.isConfirmed(await receiveOperationId(next)),
+      ]);
+      return { originalFlowRejected, originalFlowPending, outcomes, confirmed };
     }, { entry, original, duplicate, following, groupId, profile });
     expect(received).toEqual({
       originalFlowRejected: true,
-      originalFlowPending: "decrypt",
+      originalFlowPending: true,
       outcomes: ["stored", "conflict", "already-confirmed", "stored"],
+      confirmed: [true, true],
     });
     await expect(alice.page.getByRole("alert")).toContainText("有訊息使用了重複的 ID");
 
@@ -360,7 +367,7 @@ test("衝突紀錄寫入遇到配額不足時不確認，恢復空間後可重�
 }) => {
   const entry = await messageStorageEntry();
   await withPair(browser, { baseURL, viewport, isMobile, hasTouch }, async ({ alice, bob }) => {
-    const packet = await encrypt(bob, "待重試的衝突訊息");
+    const packet = await encryptTextMessage(bob, entry, "待重試的衝突訊息", 2);
     const saved = await alice.port.evaluate(async (port, { entry, packet }) => {
       const { openMessageStore, receiveMessage, receiveOperationId } =
         await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
@@ -369,7 +376,7 @@ test("衝突紀錄寫入遇到配額不足時不確認，恢復空間後可重�
       const id = "same";
       const senderId = "device-conflict-quota";
       const delivery = {
-        id, groupId, senderId, threadId: null, time: 2, seq: 2n, ciphertext: Uint8Array.from(packet),
+        id, groupId, senderId, seq: 2n, ciphertext: Uint8Array.from(packet),
       };
       await store.put([{ id, groupId, senderId, threadId: null, time: 1, text: "先前儲存的訊息" }]);
       const operationId = await receiveOperationId(delivery);
@@ -395,15 +402,14 @@ test("衝突紀錄寫入遇到配額不足時不確認，恢復空間後可重�
       } finally {
         IDBObjectStore.prototype.add = add;
       }
-      const pending = await port.recover(operationId);
+      const pending = (await port.recover(operationId)) !== null;
       const beforeRetry = await store.conflicts(groupId);
       let persistedBeforeInterruption = false;
       const interruptedPort: CryptoPort = {
         ...port,
-        confirm(id, persistDecryption) {
-          return port.confirm(id, async (plaintext) => {
-            if (!persistDecryption) throw new Error("Expected a persistence callback");
-            await persistDecryption(plaintext);
+        confirmReceived(id, persistDecryption) {
+          return port.confirmReceived(id, async (decryption) => {
+            await persistDecryption(decryption);
             persistedBeforeInterruption = true;
             throw new Error("test interruption after storing the conflict");
           });
@@ -417,23 +423,203 @@ test("衝突紀錄寫入遇到配額不足時不確認，恢復空間後可重�
       }
       const afterInterruption = {
         interrupted, persistedBeforeInterruption,
-        pending: (await port.recover(operationId))?.operation,
+        pending: (await port.recover(operationId)) !== null,
         count: (await store.conflicts(groupId)).length,
       };
       const retried = await receiveMessage(port, store, delivery);
-      await port.confirm(operationId);
       return {
         faultInjected, rejected, retried, beforeRetry: beforeRetry.length,
-        pending: pending?.operation,
-        confirmed: await port.recover(operationId) === null,
+        pending,
+        confirmed: await port.isConfirmed(operationId),
         afterInterruption,
         conflicts: (await store.conflicts(groupId)).map(({ message }) => message.text),
       };
     }, { entry, packet });
     expect(saved).toEqual({
-      faultInjected: true, rejected: true, pending: "decrypt", beforeRetry: 0, retried: "conflict", confirmed: true,
-      afterInterruption: { interrupted: true, persistedBeforeInterruption: true, pending: "decrypt", count: 1 },
+      faultInjected: true, rejected: true, pending: true, beforeRetry: 0, retried: "conflict", confirmed: true,
+      afterInterruption: { interrupted: true, persistedBeforeInterruption: true, pending: true, count: 1 },
       conflicts: ["待重試的衝突訊息"],
+    });
+  });
+});
+
+test("格式不符和永久無法解密的遞送先加密留存，再確認並繼續收件", async ({
+  browser, baseURL, viewport, isMobile, hasTouch,
+}) => {
+  const entry = await messageStorageEntry();
+  await withPair(browser, { baseURL, viewport, isMobile, hasTouch }, async ({ alice, bob }) => {
+    const unsupported = JSON.stringify({ version: 99, text: "待保留的不支援格式" });
+    const invalidUtf8 = [0xff, 0xfe, 0x00];
+    const malformed = await bob.port.evaluate(async (port, bytes) =>
+      Array.from(await port.encrypt(crypto.randomUUID(), Uint8Array.from(bytes))), invalidUtf8);
+    const unsupportedVersion = await encrypt(bob, unsupported);
+    const truncated = [0];
+    const expected = { text: "下一筆合法訊息", time: 1741796257000, threadId: "encrypted-thread" };
+    const valid = await encryptTextMessage(bob, entry, expected.text, expected.time, expected.threadId);
+    const result = await alice.port.evaluate(async (port, { entry, packets }) => {
+      const { openMessageStore, receiveMessage, receiveOperationId } =
+        await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
+      const profile = "receive-unreadable";
+      const groupId = "receive-unreadable-group";
+      const store = openMessageStore(profile);
+      const frames = packets.map((bytes, index): Required<MessageDelivery> => ({
+        groupId, id: String(index + 1), seq: BigInt(index + 1), senderId: "peer", ciphertext: Uint8Array.from(bytes),
+      }));
+      const last = frames[3];
+      const extraMetadata = { ...last, threadId: "outer-thread", time: 999 };
+      const outcomes = [];
+      for (const frame of frames.slice(0, 3)) outcomes.push(await receiveMessage(port, store, frame));
+      outcomes.push(await receiveMessage(port, store, extraMetadata));
+      const operationIds = await Promise.all(frames.map(receiveOperationId));
+      const confirmed = await Promise.all(operationIds.map((operationId) => port.isConfirmed(operationId)));
+      const records = await store.unreadable(groupId);
+      const archive = operationIds.slice(0, 3).map((id) => {
+        const record = records.find((entry) => entry.operationId === id);
+        return record ? { reason: record.reason, bytes: [...record.bytes] } : null;
+      });
+      const replay = await receiveMessage(port, store, frames[0]);
+      const reopened = openMessageStore(profile);
+      const raw = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open(`sovra-messages-profile:${profile}`);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        const stored = await new Promise<{ ciphertext: ArrayBuffer }[]>((resolve, reject) => {
+          const request = raw.transaction("conflicts").objectStore("conflicts").getAll();
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        return {
+          outcomes, confirmed, replay, archive, rawStored: JSON.stringify(stored),
+          encrypted: stored.length === 3 && stored.every(({ ciphertext }) =>
+            ciphertext instanceof ArrayBuffer && ciphertext.byteLength > 16),
+          recordCount: (await reopened.unreadable(groupId)).length,
+          messages: (await reopened.page(groupId, { limit: 10 })).messages,
+          envelopeKeys: Object.keys(last).sort(),
+          sameOperation: await receiveOperationId(extraMetadata) === operationIds[3],
+          wire: new TextDecoder().decode(last.ciphertext),
+        };
+      } finally {
+        raw.close();
+      }
+    }, { entry, packets: [malformed, unsupportedVersion, truncated, valid] });
+    expect(result.outcomes).toEqual(["unreadable", "unreadable", "unreadable", "stored"]);
+    expect(result.confirmed).toEqual([true, true, true, true]);
+    expect(result.replay).toBe("already-confirmed");
+    expect(result.archive).toEqual([
+      { reason: "format", bytes: invalidUtf8 },
+      { reason: "format", bytes: [...new TextEncoder().encode(unsupported)] },
+      { reason: "mls", bytes: truncated },
+    ]);
+    expect(result.recordCount).toBe(3);
+    expect(result.rawStored).not.toContain("待保留的不支援格式");
+    expect(result.rawStored).not.toContain('"bytes"');
+    expect(result.encrypted).toBe(true);
+    expect(result.messages).toEqual([{
+      ...expected, groupId: "receive-unreadable-group", id: "4", senderId: "peer",
+    }]);
+    expect(result.envelopeKeys).toEqual(["ciphertext", "groupId", "id", "senderId", "seq"]);
+    expect(result.sameOperation).toBe(true);
+    expect(result.wire).not.toContain(expected.threadId);
+    expect(result.wire).not.toContain(String(expected.time));
+    await expect(alice.page.getByRole("alert")).toContainText("有訊息無法讀取");
+  });
+});
+
+test("較新的 MLS epoch 未同步時不得確認，同步後可收取原遞送", async ({
+  browser, baseURL, viewport, isMobile, hasTouch,
+}) => {
+  const entry = await messageStorageEntry();
+  await withPair(browser, { baseURL, viewport, isMobile, hasTouch }, async ({ alice, bob }) => {
+    const commit = await bob.port.evaluate(async (port) => Array.from(await port.createCommit(crypto.randomUUID())));
+    await bob.port.evaluate((port, bytes) => port.applyCommit(crypto.randomUUID(), Uint8Array.from(bytes)), commit);
+    const packet = await encryptTextMessage(bob, entry, "同步後可收取", 1);
+    const result = await alice.port.evaluate(async (port, { entry, packet, commit }) => {
+      const { openMessageStore, receiveMessage, receiveOperationId } =
+        await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
+      const store = openMessageStore("epoch-retry");
+      const groupId = "epoch-retry-group";
+      const frame = { groupId, id: "epoch-message", seq: 1n, senderId: "peer", ciphertext: Uint8Array.from(packet) };
+      const operationId = await receiveOperationId(frame);
+      const rejected = await receiveMessage(port, store, frame).then(() => false, () => true);
+      const before = {
+        confirmed: await port.isConfirmed(operationId),
+        receipt: await port.recover(operationId),
+        unreadable: (await store.unreadable(groupId)).length,
+      };
+      await port.applyCommit(crypto.randomUUID(), Uint8Array.from(commit));
+      const outcome = await receiveMessage(port, store, frame);
+      return { rejected, before, outcome, confirmed: await port.isConfirmed(operationId) };
+    }, { entry, packet, commit });
+    expect(result).toEqual({
+      rejected: true,
+      before: { confirmed: false, receipt: null, unreadable: 0 },
+      outcome: "stored",
+      confirmed: true,
+    });
+    await expect(alice.page.getByRole("alert")).toHaveCount(0);
+  });
+});
+
+test("無法讀取的遞送儲存遇到配額不足時保留未確認結果", async ({
+  browser, baseURL, viewport, isMobile, hasTouch,
+}) => {
+  const entry = await messageStorageEntry();
+  await withPair(browser, { baseURL, viewport, isMobile, hasTouch }, async ({ alice }) => {
+    const result = await alice.port.evaluate(async (port, entry) => {
+      const { messageStorageEvents, openMessageStore, receiveMessage, receiveOperationId } =
+        await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
+      const store = openMessageStore("unreadable-quota");
+      const groupId = "unreadable-quota-group";
+      const frame = { groupId, id: "quota", seq: 1n, senderId: "peer", ciphertext: Uint8Array.of(0) };
+      const operationId = await receiveOperationId(frame);
+      let notices = 0;
+      messageStorageEvents.addEventListener("unreadable", () => { notices += 1; });
+      const add = IDBObjectStore.prototype.add;
+      let faultInjected = false;
+      IDBObjectStore.prototype.add = function (value, key) {
+        const request = add.call(this, value, key);
+        if (this.name === "conflicts" && value.kind === "unreadable") {
+          const transaction = this.transaction;
+          request.addEventListener("success", () => {
+            faultInjected = true;
+            Object.defineProperty(transaction, "error", { value: new DOMException("test quota", "QuotaExceededError") });
+            transaction.abort();
+          });
+        }
+        return request;
+      };
+      let rejected = false;
+      try {
+        await receiveMessage(port, store, frame);
+      } catch {
+        rejected = true;
+      } finally {
+        IDBObjectStore.prototype.add = add;
+      }
+      const before = {
+        confirmed: await port.isConfirmed(operationId),
+        receipt: (await port.recover(operationId))?.operation,
+        unreadable: (await store.unreadable(groupId)).length,
+        notices,
+        bareConfirmationRejected: await port.confirm(operationId).then(() => false, () => true),
+      };
+      const outcome = await receiveMessage(port, store, frame);
+      return {
+        faultInjected, rejected, before, outcome,
+        confirmed: await port.isConfirmed(operationId),
+        notices,
+        records: (await store.unreadable(groupId)).map(({ reason, bytes }) => ({ reason, bytes: [...bytes] })),
+      };
+    }, entry);
+    expect(result).toEqual({
+      faultInjected: true, rejected: true,
+      before: { confirmed: false, receipt: "decryptReceived", unreadable: 0, notices: 0, bareConfirmationRejected: true },
+      outcome: "unreadable",
+      confirmed: true,
+      notices: 1,
+      records: [{ reason: "mls", bytes: [0] }],
     });
   });
 });
