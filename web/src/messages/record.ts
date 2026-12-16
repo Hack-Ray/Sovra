@@ -1,6 +1,6 @@
 import { MessageStorageConflictError } from "./store";
 import type {
-  EncryptedMessageExport, LocalMessage, LocalReadPosition, MessagePage, MessagePosition, MessageQuery,
+  EncryptedMessageExport, LocalMessage, LocalMessageConflict, LocalReadPosition, MessagePage, MessagePosition, MessageQuery,
 } from "./store";
 
 export interface SealedRecord {
@@ -26,6 +26,12 @@ export function messageDatabaseName(profile: string): string {
 export function sameMessage(left: LocalMessage, right: LocalMessage): boolean {
   return left.groupId === right.groupId && left.id === right.id && left.senderId === right.senderId &&
     left.time === right.time && left.threadId === right.threadId && left.text === right.text;
+}
+
+export function checkReceivedOperationId(operationId: string): void {
+  if (typeof operationId !== "string" || !operationId.length || operationId.length > 256) {
+    throw new TypeError("Invalid message delivery operation ID");
+  }
 }
 
 export function prepareMessageBatch(messages: readonly LocalMessage[]): LocalMessage[] {
@@ -92,8 +98,10 @@ export async function unseal<T>(key: CryptoKey, scope: string, { iv, ciphertext 
 
 export async function exportData(
   key: CryptoKey, profile: string, groupId: string, messages: LocalMessage[], reads: ReadPositions[],
+  conflicts: LocalMessageConflict[] = [],
 ): Promise<EncryptedMessageExport> {
   const scope = JSON.stringify(["sovra-messages-export", 2, profile, groupId]);
-  const { iv, ciphertext } = await seal(key, scope, { messages, reads });
+  const payload = conflicts.length ? { messages, reads, conflicts } : { messages, reads };
+  const { iv, ciphertext } = await seal(key, scope, payload);
   return { version: 2, iv: [...iv], ciphertext: [...new Uint8Array(ciphertext)] };
 }

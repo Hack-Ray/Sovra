@@ -1,4 +1,4 @@
-import { validOperationId } from "./operation-id";
+import { receiveOperationPrefix, validOperationId } from "./operation-id";
 import type { CryptoOperation, CryptoReply, CryptoRequest } from "./port";
 import { EncryptedSnapshotStore } from "./storage";
 
@@ -178,6 +178,10 @@ function start(profile: string) {
         if ("operationId" in operation && !validOperationId(operation.operationId)) {
           return { id, ok: false };
         }
+        if (operation.name === "execute" && operation.operationId.startsWith(receiveOperationPrefix) &&
+            operation.command.name !== "decrypt") {
+          return { id, ok: false };
+        }
         store ??= await EncryptedSnapshotStore.open(profile);
         if (operation.name === "pendingCommit") {
           const packet = (await getDevice(store, false))?.pending_commit();
@@ -189,6 +193,9 @@ function start(profile: string) {
         }
 
         const receipt = await store.loadResult(operation.operationId);
+        if (operation.name === "isConfirmed") {
+          return { id, ok: true, value: receipt === "confirmed" };
+        }
         if (operation.name === "recover") {
           const value = receipt && receipt !== "confirmed" ? {
             operation: receipt.operation, bytes: receipt.bytes,

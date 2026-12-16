@@ -239,9 +239,7 @@ test("持有分頁在解密快照提交後關閉，其他分頁可重取並先�
       } finally { db.close(); }
     }, operationId);
     expect(await rawResult()).toMatchObject({ encrypted: true });
-    const files = await readdir(new URL("../../dist/assets/", import.meta.url));
-    const entry = files.find((file) => /^message-storage-[^/]+\.js$/.test(file));
-    expect(entry).toBeTruthy();
+    const entry = await messageStorageEntry();
     const saved = await follower.port.evaluate(async (port, { operationId, entry }) => {
       const { openMessageStore } = await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
       const store = openMessageStore("crypto-recovery-profile");
@@ -261,6 +259,183 @@ test("持有分頁在解密快照提交後關閉，其他分頁可重取並先�
       port.decrypt(operationId, Uint8Array.from(packet)), { operationId, packet })).rejects.toThrow();
     expect(await decrypt(follower, await encrypt(bob, "下一則仍可解密"))).toBe("下一則仍可解密");
   } finally { await peer.close(); }
+});
+
+async function messageStorageEntry(): Promise<string> {
+  const assets = await readdir(new URL("../../dist/assets/", import.meta.url));
+  const entry = assets.find((file) => /^message-storage-[^/]+\.js$/.test(file));
+  if (!entry) throw new Error("Missing built message storage");
+  return entry;
+}
+
+test("同一訊息 ID 的衝突另存並顯示提示，後續遞送仍能確認", async ({
+  browser, baseURL, viewport, isMobile, hasTouch,
+}) => {
+  const entry = await messageStorageEntry();
+  await withPair(browser, { baseURL, viewport, isMobile, hasTouch }, async ({ alice, bob }) => {
+    const original = await encrypt(bob, "原始訊息");
+    const duplicate = await encrypt(bob, "\uFEFF同 ID 的另一則訊息");
+    const following = await encrypt(bob, "後續訊息");
+    const groupId = "receive-conflicts";
+    const profile = "conflict-receiver";
+    const received = await alice.port.evaluate(async (port, { entry, original, duplicate, following, groupId, profile }) => {
+      const { openMessageStore, receiveMessage, receiveOperationId } =
+        await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
+      const store = openMessageStore(profile);
+      const delivery = (seq: bigint, packet: number[], id: string) => ({
+        seq, ciphertext: Uint8Array.from(packet), id, groupId, time: Number(seq),
+        threadId: null, senderId: "device-receive-conflicts",
+      });
+      const conflict = delivery(2n, duplicate, "same");
+      const next = delivery(3n, following, "next");
+      const first = await receiveMessage(port, store, delivery(1n, original, "same"));
+      const conflictOperationId = await receiveOperationId(conflict);
+      await port.decrypt(conflictOperationId, conflict.ciphertext);
+      const { id, groupId: conflictGroup, time, threadId, senderId } = conflict;
+      let originalFlowRejected = false;
+      try {
+        await port.confirm(conflictOperationId, async (plaintext) => {
+          await store.put([{
+            id, groupId: conflictGroup, time, threadId, senderId,
+            text: new TextDecoder().decode(plaintext),
+          }]);
+        });
+      } catch {
+        originalFlowRejected = true;
+      }
+      const originalFlowPending = (await port.recover(conflictOperationId))?.operation;
+      const outcomes = [
+        first,
+        await receiveMessage(port, store, conflict),
+        await receiveMessage(port, store, conflict),
+        await receiveMessage(port, store, next),
+      ];
+      await port.confirm(conflictOperationId);
+      await port.confirm(await receiveOperationId(next));
+      return { originalFlowRejected, originalFlowPending, outcomes };
+    }, { entry, original, duplicate, following, groupId, profile });
+    expect(received).toEqual({
+      originalFlowRejected: true,
+      originalFlowPending: "decrypt",
+      outcomes: ["stored", "conflict", "already-confirmed", "stored"],
+    });
+    await expect(alice.page.getByRole("alert")).toContainText("有訊息使用了重複的 ID");
+
+    await alice.page.reload();
+    const stored = await alice.page.evaluate(async ({ entry, groupId, profile }) => {
+      const { openMessageStore } =
+        await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
+      const store = openMessageStore(profile);
+      const { messages } = await store.page(groupId, { limit: 10 });
+      const conflicts = await store.conflicts(groupId);
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open(`sovra-messages-profile:${profile}`);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        const rows = await new Promise<unknown[]>((resolve, reject) => {
+          const request = db.transaction("conflicts").objectStore("conflicts").getAll();
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        return {
+          messages: messages.map(({ id, text }) => ({ id, text })),
+          conflicts: conflicts.map(({ message: { id, text } }) => ({ id, text })),
+          atRest: JSON.stringify(rows),
+        };
+      } finally {
+        db.close();
+      }
+    }, { entry, groupId, profile });
+    expect(stored.messages).toEqual([{ id: "next", text: "後續訊息" }, { id: "same", text: "原始訊息" }]);
+    expect(stored.conflicts).toEqual([{ id: "same", text: "\uFEFF同 ID 的另一則訊息" }]);
+    expect(stored.atRest).not.toContain("同 ID 的另一則訊息");
+    expect(stored.atRest).not.toContain("device-receive-conflicts");
+  });
+});
+
+test("衝突紀錄寫入遇到配額不足時不確認，恢復空間後可重試", async ({
+  browser, baseURL, viewport, isMobile, hasTouch,
+}) => {
+  const entry = await messageStorageEntry();
+  await withPair(browser, { baseURL, viewport, isMobile, hasTouch }, async ({ alice, bob }) => {
+    const packet = await encrypt(bob, "待重試的衝突訊息");
+    const saved = await alice.port.evaluate(async (port, { entry, packet }) => {
+      const { openMessageStore, receiveMessage, receiveOperationId } =
+        await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
+      const groupId = "receive-conflict-quota";
+      const store = openMessageStore("conflict-quota");
+      const id = "same";
+      const senderId = "device-conflict-quota";
+      const delivery = {
+        id, groupId, senderId, threadId: null, time: 2, seq: 2n, ciphertext: Uint8Array.from(packet),
+      };
+      await store.put([{ id, groupId, senderId, threadId: null, time: 1, text: "先前儲存的訊息" }]);
+      const operationId = await receiveOperationId(delivery);
+      const add = IDBObjectStore.prototype.add;
+      let faultInjected = false;
+      IDBObjectStore.prototype.add = function (value, key) {
+        const request = add.call(this, value, key);
+        if (this.name === "conflicts") {
+          const transaction = this.transaction;
+          request.addEventListener("success", () => {
+            faultInjected = true;
+            Object.defineProperty(transaction, "error", { value: new DOMException("test quota", "QuotaExceededError") });
+            transaction.abort();
+          });
+        }
+        return request;
+      };
+      let rejected = false;
+      try {
+        await receiveMessage(port, store, delivery);
+      } catch {
+        rejected = true;
+      } finally {
+        IDBObjectStore.prototype.add = add;
+      }
+      const pending = await port.recover(operationId);
+      const beforeRetry = await store.conflicts(groupId);
+      let persistedBeforeInterruption = false;
+      const interruptedPort: CryptoPort = {
+        ...port,
+        confirm(id, persistDecryption) {
+          return port.confirm(id, async (plaintext) => {
+            if (!persistDecryption) throw new Error("Expected a persistence callback");
+            await persistDecryption(plaintext);
+            persistedBeforeInterruption = true;
+            throw new Error("test interruption after storing the conflict");
+          });
+        },
+      };
+      let interrupted = false;
+      try {
+        await receiveMessage(interruptedPort, store, delivery);
+      } catch {
+        interrupted = true;
+      }
+      const afterInterruption = {
+        interrupted, persistedBeforeInterruption,
+        pending: (await port.recover(operationId))?.operation,
+        count: (await store.conflicts(groupId)).length,
+      };
+      const retried = await receiveMessage(port, store, delivery);
+      await port.confirm(operationId);
+      return {
+        faultInjected, rejected, retried, beforeRetry: beforeRetry.length,
+        pending: pending?.operation,
+        confirmed: await port.recover(operationId) === null,
+        afterInterruption,
+        conflicts: (await store.conflicts(groupId)).map(({ message }) => message.text),
+      };
+    }, { entry, packet });
+    expect(saved).toEqual({
+      faultInjected: true, rejected: true, pending: "decrypt", beforeRetry: 0, retried: "conflict", confirmed: true,
+      afterInterruption: { interrupted: true, persistedBeforeInterruption: true, pending: "decrypt", count: 1 },
+      conflicts: ["待重試的衝突訊息"],
+    });
+  });
 });
 
 test("建群回覆遺失後能取回原本的 commit 並完成 MLS 建群", async ({
