@@ -343,6 +343,11 @@ fn classify_application_error<E>(error: ProcessMessageError<E>) -> ApplicationFa
             | ValidationError::WrongGroupId
             | ValidationError::WrongWireFormat
             | ValidationError::NonMemberApplicationMessage
+            | ValidationError::InvalidSignature
+            | ValidationError::UnknownMember
+            | ValidationError::CannotDecryptOwnMessage
+            | ValidationError::MissingMembershipTag
+            | ValidationError::InvalidMembershipTag
             | ValidationError::UnableToDecrypt(
                 MessageDecryptionError::WrongWireFormat
                 | MessageDecryptionError::MalformedContent
@@ -350,6 +355,8 @@ fn classify_application_error<E>(error: ProcessMessageError<E>) -> ApplicationFa
                 | MessageDecryptionError::GenerationOutOfBound
                 | MessageDecryptionError::SecretTreeError(
                     SecretTreeError::SecretReuseError
+                    | SecretTreeError::IndexOutOfBounds
+                    | SecretTreeError::RatchetTooLong
                     | SecretTreeError::TooDistantInThePast
                     | SecretTreeError::TooDistantInTheFuture,
                 ),
