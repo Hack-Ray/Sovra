@@ -10,6 +10,13 @@ export interface LocalMessage extends MessagePosition {
   threadId: string | null;
 }
 
+export interface LocalMessageConflict {
+  operationId: string;
+  message: LocalMessage;
+}
+
+export type ReceivedMessageDisposition = "stored" | "conflict";
+
 export interface MessagePage {
   messages: LocalMessage[];
   next?: MessagePosition;
@@ -41,6 +48,8 @@ export class MessageStorageConflictError extends Error {
 
 export interface MessageStore {
   put(messages: readonly LocalMessage[]): Promise<void>;
+  putReceived(operationId: string, message: LocalMessage): Promise<ReceivedMessageDisposition>;
+  conflicts(groupId: string): Promise<LocalMessageConflict[]>;
   page(groupId: string, query: MessageQuery): Promise<MessagePage>;
   readPosition(groupId: string, threadId: string | null): Promise<MessagePosition | null>;
   markRead(groupId: string, position: LocalReadPosition): Promise<void>;

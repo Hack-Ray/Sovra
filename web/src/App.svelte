@@ -36,6 +36,7 @@
   let phase = $state<"loading" | "ready" | "busy" | "storage-unavailable">("loading");
   let feedback = $state<Feedback | null>(null);
   let messageStorageFull = $state(false);
+  let messageStorageConflict = $state(false);
   let session = $state.raw<Session | null>(null);
   let sessionStatus = $state<"checking" | "verified" | "unavailable">("checking");
   let sessionTimer: number | undefined;
@@ -187,11 +188,16 @@
       messageStorageFull = true;
     }
     messageStorageEvents.addEventListener("quota", showStorageNotice);
+    function showConflictNotice() {
+      messageStorageConflict = true;
+    }
+    messageStorageEvents.addEventListener("conflict", showConflictNotice);
 
     return () => {
       systemTheme.removeEventListener("change", syncSystemTheme);
       window.removeEventListener("hashchange", navigate);
       messageStorageEvents.removeEventListener("quota", showStorageNotice);
+      messageStorageEvents.removeEventListener("conflict", showConflictNotice);
       window.clearTimeout(sessionTimer);
     };
   });
@@ -237,6 +243,9 @@
     <h1 tabindex="-1" bind:this={heading}>{route.label}</h1>
     {#if messageStorageFull}
       <p class="session-status" role="alert">本機訊息儲存空間不足。已儲存的訊息已保留，請釋出空間後重試。</p>
+    {/if}
+    {#if messageStorageConflict}
+      <p class="session-status" role="alert">有訊息使用了重複的 ID。原訊息已保留，衝突的訊息已另存於此裝置。</p>
     {/if}
     {#if isLogin}
       <Login

@@ -14,6 +14,7 @@ export interface CryptoPort {
   createCommit(id: string): Promise<Uint8Array>;
   applyCommit(id: string, accepted: Uint8Array): Promise<Uint8Array>;
   recover(id: string): Promise<CryptoResult | null>;
+  isConfirmed(id: string): Promise<boolean>;
   /** For decrypt, the callback must durably write to MessageStore before returning. */
   confirm(id: string, persistDecryption?: (plaintext: Uint8Array) => Promise<void>): Promise<void>;
   pendingCommit(): Promise<Uint8Array | null>;
@@ -27,6 +28,7 @@ export type CryptoOperation =
 export type CryptoRequestOperation =
   | { name: "execute"; operationId: string; command: CryptoOperation }
   | { name: "recover"; operationId: string }
+  | { name: "isConfirmed"; operationId: string }
   | { name: "confirm"; operationId: string; requireConfirmed: boolean }
   | { name: "pendingCommit" };
 
@@ -35,7 +37,7 @@ export interface CryptoRequest {
   operation: CryptoRequestOperation;
 }
 
-type ReplyValue = Uint8Array | CryptoResult | null;
+type ReplyValue = Uint8Array | CryptoResult | boolean | null;
 
 export type CryptoReply =
   | { id: string; ok: true; value: ReplyValue }
@@ -101,7 +103,7 @@ export function openCryptoPort(profile: string): CryptoPort {
 
   async function recover(operationId: string): Promise<CryptoResult | null> {
     const result = await request({ name: "recover", operationId });
-    if (result instanceof Uint8Array) throw new Error("Unexpected crypto reply");
+    if (result instanceof Uint8Array || typeof result === "boolean") throw new Error("Unexpected crypto reply");
     return result;
   }
 
@@ -114,6 +116,11 @@ export function openCryptoPort(profile: string): CryptoPort {
     createCommit: (id) => execute(id, { name: "createCommit" }),
     applyCommit: (id, bytes) => execute(id, { name: "applyCommit", bytes }),
     recover,
+    async isConfirmed(operationId) {
+      const result = await request({ name: "isConfirmed", operationId });
+      if (typeof result !== "boolean") throw new Error("Unexpected crypto reply");
+      return result;
+    },
     async confirm(operationId, persistDecryption) {
       const result = await recover(operationId);
       if (result?.operation === "decrypt") {
