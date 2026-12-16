@@ -448,15 +448,22 @@ test("格式不符和永久無法解密的遞送先加密留存，再確認並�
 }) => {
   const entry = await messageStorageEntry();
   await withPair(browser, { baseURL, viewport, isMobile, hasTouch }, async ({ alice, bob }) => {
+    const late = await encryptTextMessage(bob, entry, "延遲送達", 1);
+    const commit = await alice.port.evaluate(async (port) => Array.from(await port.createCommit(crypto.randomUUID())));
+    for (const tab of [alice, bob]) {
+      await tab.port.evaluate((port, bytes) => port.applyCommit(crypto.randomUUID(), Uint8Array.from(bytes)), commit);
+    }
     const unsupported = JSON.stringify({ version: 99, text: "待保留的不支援格式" });
     const invalidUtf8 = [0xff, 0xfe, 0x00];
     const malformed = await bob.port.evaluate(async (port, bytes) =>
       Array.from(await port.encrypt(crypto.randomUUID(), Uint8Array.from(bytes))), invalidUtf8);
     const unsupportedVersion = await encrypt(bob, unsupported);
     const truncated = [0];
+    const damaged = await encryptTextMessage(bob, entry, "驗證失敗", 2);
+    damaged[damaged.length - 1] ^= 1;
     const expected = { text: "下一筆合法訊息", time: 1741796257000, threadId: "encrypted-thread" };
     const valid = await encryptTextMessage(bob, entry, expected.text, expected.time, expected.threadId);
-    const result = await alice.port.evaluate(async (port, { entry, packets }) => {
+    const result = await alice.port.evaluate(async (port, { entry, packets, payloads }) => {
       const { openMessageStore, receiveMessage, receiveOperationId } =
         await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
       const profile = "receive-unreadable";
@@ -465,17 +472,20 @@ test("格式不符和永久無法解密的遞送先加密留存，再確認並�
       const frames = packets.map((bytes, index): Required<MessageDelivery> => ({
         groupId, id: String(index + 1), seq: BigInt(index + 1), senderId: "peer", ciphertext: Uint8Array.from(bytes),
       }));
-      const last = frames[3];
+      const last = frames[frames.length - 1];
       const extraMetadata = { ...last, threadId: "outer-thread", time: 999 };
       const outcomes = [];
-      for (const frame of frames.slice(0, 3)) outcomes.push(await receiveMessage(port, store, frame));
+      for (const frame of frames.slice(0, -1)) outcomes.push(await receiveMessage(port, store, frame));
       outcomes.push(await receiveMessage(port, store, extraMetadata));
       const operationIds = await Promise.all(frames.map(receiveOperationId));
       const confirmed = await Promise.all(operationIds.map((operationId) => port.isConfirmed(operationId)));
       const records = await store.unreadable(groupId);
-      const archive = operationIds.slice(0, 3).map((id) => {
+      const archive = operationIds.slice(0, -1).map((id, index) => {
         const record = records.find((entry) => entry.operationId === id);
-        return record ? { reason: record.reason, bytes: [...record.bytes] } : null;
+        if (!record) return false;
+        const expected = index < 2 ? payloads[index] : packets[index];
+        return record.reason === (index < 2 ? "format" : "mls") && record.bytes.length === expected.length &&
+          record.bytes.every((byte, i) => byte === expected[i]);
       });
       const replay = await receiveMessage(port, store, frames[0]);
       const reopened = openMessageStore(profile);
@@ -492,32 +502,31 @@ test("格式不符和永久無法解密的遞送先加密留存，再確認並�
         });
         return {
           outcomes, confirmed, replay, archive, rawStored: JSON.stringify(stored),
-          encrypted: stored.length === 3 && stored.every(({ ciphertext }) =>
+          encrypted: stored.length === archive.length && stored.every(({ ciphertext }) =>
             ciphertext instanceof ArrayBuffer && ciphertext.byteLength > 16),
           recordCount: (await reopened.unreadable(groupId)).length,
           messages: (await reopened.page(groupId, { limit: 10 })).messages,
           envelopeKeys: Object.keys(last).sort(),
-          sameOperation: await receiveOperationId(extraMetadata) === operationIds[3],
+          sameOperation: await receiveOperationId(extraMetadata) === operationIds.at(-1),
           wire: new TextDecoder().decode(last.ciphertext),
         };
       } finally {
         raw.close();
       }
-    }, { entry, packets: [malformed, unsupportedVersion, truncated, valid] });
-    expect(result.outcomes).toEqual(["unreadable", "unreadable", "unreadable", "stored"]);
-    expect(result.confirmed).toEqual([true, true, true, true]);
+    }, {
+      entry, payloads: [invalidUtf8, [...new TextEncoder().encode(unsupported)]],
+      packets: [malformed, unsupportedVersion, truncated, late, damaged, malformed, valid],
+    });
+    expect(result.outcomes).toEqual([...Array(6).fill("unreadable"), "stored"]);
+    expect(result.confirmed).toEqual(Array(7).fill(true));
     expect(result.replay).toBe("already-confirmed");
-    expect(result.archive).toEqual([
-      { reason: "format", bytes: invalidUtf8 },
-      { reason: "format", bytes: [...new TextEncoder().encode(unsupported)] },
-      { reason: "mls", bytes: truncated },
-    ]);
-    expect(result.recordCount).toBe(3);
+    expect(result.archive).toEqual(Array(6).fill(true));
+    expect(result.recordCount).toBe(6);
     expect(result.rawStored).not.toContain("待保留的不支援格式");
     expect(result.rawStored).not.toContain('"bytes"');
     expect(result.encrypted).toBe(true);
     expect(result.messages).toEqual([{
-      ...expected, groupId: "receive-unreadable-group", id: "4", senderId: "peer",
+      ...expected, groupId: "receive-unreadable-group", id: "7", senderId: "peer",
     }]);
     expect(result.envelopeKeys).toEqual(["ciphertext", "groupId", "id", "senderId", "seq"]);
     expect(result.sameOperation).toBe(true);

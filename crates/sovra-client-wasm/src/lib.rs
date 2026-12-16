@@ -429,26 +429,77 @@ mod tests {
         alice.create_commit().unwrap();
     }
 
-    #[test]
-    fn receive_rejects_malformed_packets_but_can_retry_after_an_epoch_update() {
+    fn pair() -> (Device, Device) {
         let mut alice = Device::new("alice").unwrap();
         let mut bob = Device::new("bob").unwrap();
         let initial = alice.create_group(&bob.key_package().unwrap()).unwrap();
         bob.join(&alice.apply_commit(&initial).unwrap()).unwrap();
+        (alice, bob)
+    }
 
-        let snapshot = alice.snapshot().unwrap();
-        assert_eq!(alice.decrypt_received(&[0]).unwrap(), None);
-        assert_eq!(alice.snapshot().unwrap(), snapshot);
+    fn assert_unreadable(receiver: &mut Device, packet: &[u8]) {
+        let before = receiver.snapshot().unwrap();
+        assert!(matches!(
+            receiver.decrypt_application(packet),
+            Err(ApplicationFailure::Unreadable(_))
+        ));
+        assert!(receiver.snapshot().unwrap() == before);
+    }
+
+    #[test]
+    fn late_messages_are_unreadable_after_one_or_more_commits() {
+        let (mut alice, mut bob) = pair();
+        let late = bob.encrypt(&[1]).unwrap();
+        for _ in 0..2 {
+            let commit = alice.create_commit().unwrap();
+            alice.apply_commit(&commit).unwrap();
+            bob.apply_commit(&commit).unwrap();
+            assert_unreadable(&mut alice, &late);
+        }
+    }
+
+    #[test]
+    fn failed_authentication_keeps_the_committed_snapshot() {
+        let (mut alice, mut bob) = pair();
+        let original = bob.encrypt(&[1]).unwrap();
+        let mut damaged = original.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_unreadable(&mut alice, &damaged);
+        let mut restored = Device::restore(&alice.snapshot().unwrap()).unwrap();
+        assert!(restored.decrypt_received(&original).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_reused_generation_is_unreadable() {
+        let (mut alice, mut bob) = pair();
+        let packet = bob.encrypt(&[1]).unwrap();
+        assert!(alice.decrypt_received(&packet).unwrap().is_some());
+        assert_unreadable(&mut alice, &packet);
+    }
+
+    #[test]
+    fn a_different_group_at_the_same_epoch_is_unreadable() {
+        let (mut alice, _) = pair();
+        let (_, mut other) = pair();
+        assert_unreadable(&mut alice, &other.encrypt(&[1]).unwrap());
+    }
+
+    #[test]
+    fn receive_rejects_malformed_packets_but_can_retry_after_an_epoch_update() {
+        let (mut alice, mut bob) = pair();
+        assert_unreadable(&mut alice, &[0]);
 
         let accepted = bob.create_commit().unwrap();
         bob.apply_commit(&accepted).unwrap();
         assert_eq!(alice.decrypt_received(&accepted).unwrap(), None);
 
         let next = bob.encrypt(b"new epoch").unwrap();
+        let before = alice.snapshot().unwrap();
         assert!(matches!(
             alice.decrypt_application(&next),
             Err(ApplicationFailure::Retry(_))
         ));
+        assert!(alice.snapshot().unwrap() == before);
         alice.apply_commit(&accepted).unwrap();
         assert_eq!(
             alice.decrypt_received(&next).unwrap(),
