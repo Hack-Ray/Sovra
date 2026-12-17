@@ -1,6 +1,8 @@
+import { fixtureExporter, trackKey } from "./keys.mjs";
+
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitUntil(predicate, label) {
+export async function waitUntil(predicate, label) {
   const deadline = performance.now() + 10_000;
   while (performance.now() < deadline) {
     const value = await predicate();
@@ -10,7 +12,7 @@ async function waitUntil(predicate, label) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-function createVideoFixture() {
+export function createVideoFixture() {
   const canvas = document.createElement("canvas");
   canvas.width = 320;
   canvas.height = 180;
@@ -26,6 +28,24 @@ function createVideoFixture() {
   render();
   const timer = setInterval(render, 1000 / 15);
   return { stream: canvas.captureStream(15), timer };
+}
+
+export async function negotiate(sender, receiver) {
+  await sender.setLocalDescription(await sender.createOffer());
+  await waitUntil(() => sender.iceGatheringState === "complete", "sender ICE");
+  await receiver.setRemoteDescription(sender.localDescription);
+  await receiver.setLocalDescription(await receiver.createAnswer());
+  await waitUntil(() => receiver.iceGatheringState === "complete", "receiver ICE");
+  await sender.setRemoteDescription(receiver.localDescription);
+}
+
+export function preferCodec(transceiver, track) {
+  const mimeType = track.kind === "video" ? "video/VP8" : "audio/opus";
+  const codecs = RTCRtpSender.getCapabilities(track.kind).codecs.filter(
+    (codec) => codec.mimeType.toLowerCase() === mimeType.toLowerCase(),
+  );
+  if (codecs.length === 0) throw new Error(`Codec unavailable: ${mimeType}`);
+  transceiver.setCodecPreferences(codecs);
 }
 
 export async function runP2p() {
@@ -49,15 +69,15 @@ export async function runP2p() {
   let transformError;
   worker.onmessage = ({ data }) => {
     if (data.error) transformError = data.error;
-    else stats.set(`${data.direction}:${data.kind}`, data);
+    else if (data.frames === 5) stats.set(`${data.direction}:${data.kind}`, data);
   };
   worker.onerror = () => { transformError = "SFrame worker failed"; };
 
-  // Local fixtures replace key delivery from the MLS exporter. They never go
-  // through signaling and a fresh key is used for each sender track and run.
-  const fixtureKeys = new Map(["audio", "video"].map((kind, index) => [
-    kind, { keyId: index + 1, key: crypto.getRandomValues(new Uint8Array(32)) },
-  ]));
+  const exporter = await fixtureExporter();
+  const fixtureKeys = new Map([
+    ["audio", await trackKey(exporter, 0, 0)],
+    ["video", await trackKey(exporter, 0, 1)],
+  ]);
   const attach = (endpoint, direction, kind) => {
     endpoint.transform = new RTCRtpScriptTransform(worker, {
       direction, kind, ...fixtureKeys.get(kind),
@@ -73,20 +93,10 @@ export async function runP2p() {
     };
     for (const track of [...destination.stream.getTracks(), ...video.getTracks()]) {
       const transceiver = sender.addTransceiver(track, { direction: "sendonly" });
-      const mimeType = track.kind === "video" ? "video/VP8" : "audio/opus";
-      const codecs = RTCRtpSender.getCapabilities(track.kind).codecs.filter(
-        (codec) => codec.mimeType.toLowerCase() === mimeType.toLowerCase(),
-      );
-      if (codecs.length === 0) throw new Error(`Codec unavailable: ${mimeType}`);
-      transceiver.setCodecPreferences(codecs);
+      preferCodec(transceiver, track);
       attach(transceiver.sender, "send", track.kind);
     }
-    await sender.setLocalDescription(await sender.createOffer());
-    await waitUntil(() => sender.iceGatheringState === "complete", "sender ICE");
-    await receiver.setRemoteDescription(sender.localDescription);
-    await receiver.setLocalDescription(await receiver.createAnswer());
-    await waitUntil(() => receiver.iceGatheringState === "complete", "receiver ICE");
-    await sender.setRemoteDescription(receiver.localDescription);
+    await negotiate(sender, receiver);
 
     const decoded = await waitUntil(async () => {
       if (transformError) throw new Error(transformError);
@@ -126,15 +136,22 @@ export async function runP2p() {
 }
 
 document.querySelector("#start").onclick = async (event) => {
-  event.currentTarget.disabled = true;
+  const button = event.currentTarget;
+  button.disabled = true;
   const result = document.querySelector("#result");
+  delete result.dataset.status;
   result.textContent = "測試執行中";
   try {
-    const details = await runP2p();
+    const count = Number(document.querySelector("#participants").value);
+    const details = count === 2
+      ? await runP2p()
+      : await (await import("./meeting.mjs")).runMeeting(count);
     result.textContent = JSON.stringify(details, null, 2);
     result.dataset.status = "pass";
   } catch (error) {
     result.textContent = error.message;
     result.dataset.status = "fail";
+  } finally {
+    button.disabled = false;
   }
 };

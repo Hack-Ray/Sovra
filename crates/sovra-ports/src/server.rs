@@ -88,3 +88,18 @@ pub trait LeaseStore: Send + Sync {
     fn heartbeat(&self, lease: &Lease, ttl_secs: u64) -> Result<Option<Lease>, PortError>;
     fn release(&self, lease: &Lease) -> Result<(), PortError>;
 }
+
+/// Downlink choice for a single publisher. The relay never receives key material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoLayer {
+    Low,
+    Medium,
+    High,
+}
+
+/// Map a requested subscription to the relay's track identifiers.
+/// Each subscription includes audio and at most one video encoding.
+pub trait MediaRelay {
+    type Subscription;
+    fn subscribe(&self, publisher: u8, video: Option<VideoLayer>) -> Self::Subscription;
+}
