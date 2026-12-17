@@ -1,8 +1,8 @@
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
 use sovra_directory::{
-    Approval, Device, DeviceEvent, Enrollment, KeyPackage, PackageKind, PersonaId, Revocation,
-    VerifiedDeviceLog,
+    Approval, Device, DeviceEvent, Enrollment, FallbackRotation, KeyPackage, PackageKind,
+    PersonaId, Revocation, VerifiedDeviceLog,
 };
 use sovra_protocol::DeviceId;
 use uuid::Uuid;
@@ -10,6 +10,7 @@ use uuid::Uuid;
 pub(super) struct Fixture {
     persona: PersonaId,
     log: VerifiedDeviceLog,
+    fallback: Option<KeyPackage>,
 }
 
 fn key(n: u8) -> SigningKey {
@@ -61,6 +62,7 @@ impl Fixture {
         assert_eq!(prepare, json!({"persona":id(persona.0)}));
         let mut f = Self {
             persona,
+            fallback: None,
             log: VerifiedDeviceLog::new(persona, device(1)),
         };
         let (first, req) = f.registration(1, 1);
@@ -92,7 +94,7 @@ impl Fixture {
         let result = client
             .directory("log", json!({"persona":id(self.persona.0)}), StatusCode::OK)
             .await;
-        let expected:Vec<_> = self.log.events().iter().map(|event|match event {
+        let expected: Vec<_> = self.log.events().iter().map(|event| match event {
             DeviceEvent::Enrolled(e) | DeviceEvent::EnrolledV2(e) => json!({
                 "event":"enrolled","version": if e.approval.is_some(){2}else{1},
                 "device":id(e.device.id.0),"signing_key":e.device.signing_key,
@@ -102,6 +104,11 @@ impl Fixture {
             }),
             DeviceEvent::RevokedV2(e) => json!({"event":"revoked","version":2,
                 "device":id(e.device.0),"revoker":id(e.revoker.0),"log_seq":e.log_seq,"signature":&e.signature[..]}),
+            DeviceEvent::FallbackRotated(e) => json!({
+                "event":"rotated","version":1,"device":id(e.device.0),"log_seq":e.log_seq,
+                "old_id":id(e.old_id),"new_id":id(e.new_id),
+                "content_hash":e.new_package_hash,"signature":&e.signature[..]
+            }),
             _=>panic!("unexpected fixture event"),
         }).collect();
         assert_eq!(result, Value::Array(expected));
@@ -148,7 +155,13 @@ async fn revoke_and_retry(world: &mut PasskeyWorld) {
     rev.signature = key(1)
         .sign(&rev.signing_message_v2(f.persona, position.previous_hash))
         .to_bytes();
-    client.directory("revoke",json!({"persona":id(f.persona.0),"device":id(root.0),"revoker":id(root.0),"signature":&rev.signature[..],"log_seq":position.seq}),StatusCode::NO_CONTENT).await;
+    let request = json!({
+        "persona":id(f.persona.0), "device":id(root.0), "revoker":id(root.0),
+        "signature":&rev.signature[..], "log_seq":position.seq,
+    });
+    client
+        .directory("revoke", request, StatusCode::NO_CONTENT)
+        .await;
     f.log
         .update(&[f.log.events()[0], DeviceEvent::RevokedV2(rev)])
         .unwrap();
@@ -265,7 +278,16 @@ impl Fixture {
         };
         let mut builder = openmls::prelude::KeyPackage::builder();
         if fallback {
-            builder = builder.mark_as_last_resort();
+            use openmls::prelude::{Capabilities, ExtensionType};
+            builder = builder
+                .mark_as_last_resort()
+                .leaf_node_capabilities(Capabilities::new(
+                    None,
+                    None,
+                    Some(&[ExtensionType::LastResort]),
+                    None,
+                    None,
+                ));
         }
         let bundle = builder
             .build(suite, &OpenMlsRustCrypto::default(), &signer, credential)
@@ -343,4 +365,67 @@ async fn valid_mls(world: &mut PasskeyWorld) {
     client
         .directory("upload", f.upload(&package), StatusCode::FORBIDDEN)
         .await;
+}
+
+impl Fixture {
+    async fn rotate(
+        &self,
+        client: &Client,
+        replacement: &KeyPackage,
+        status: StatusCode,
+    ) -> FallbackRotation {
+        let position = self.log.next_log_position().unwrap();
+        let mut record = FallbackRotation {
+            device: device(1).id,
+            log_seq: position.seq,
+            old_id: self.fallback.as_ref().unwrap().id,
+            new_id: replacement.id,
+            new_package_hash: replacement.content_hash(),
+            signature: [0; 64],
+        };
+        record.signature = key(1)
+            .sign(&record.signing_message(self.persona, position.previous_hash))
+            .to_bytes();
+        let request = json!({
+            "upload":self.upload(replacement), "log_seq":position.seq,
+            "old_id":id(record.old_id), "signature":&record.signature[..]
+        });
+        client.directory("rotate", request, status).await;
+        record
+    }
+}
+
+#[when("已核准裝置嘗試以不同 leaf 金鑰輪替保留套件")]
+async fn invalid_rotation(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let mut f = Fixture::new(client).await;
+    let original = f.package(1, 1, 7, true);
+    client
+        .directory("upload", f.upload(&original), StatusCode::NO_CONTENT)
+        .await;
+    f.fallback = Some(original);
+    f.rotate(client, &f.package(2, 1, 8, true), StatusCode::FORBIDDEN)
+        .await;
+    world.directory = Some(f);
+}
+
+#[then("舊保留套件和紀錄維持原狀直到正確輪替")]
+async fn valid_rotation(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = world.directory.as_mut().unwrap();
+    f.check_history(client).await;
+    f.take(client, f.fallback.as_ref()).await;
+    let replacement = f.package(1, 1, 8, true);
+    let record = f.rotate(client, &replacement, StatusCode::NO_CONTENT).await;
+    f.log
+        .update(&[f.log.events()[0], DeviceEvent::FallbackRotated(record)])
+        .unwrap();
+    f.check_history(client).await;
+    f.take(client, Some(&replacement)).await;
+    assert!(sovra_directory_mls::verify_package(
+        &f.log,
+        device(1).id,
+        f.fallback.as_ref().unwrap()
+    )
+    .is_err());
 }
