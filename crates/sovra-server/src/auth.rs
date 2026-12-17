@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::*;
 
+mod directory;
 mod rate_limit;
 
 use rate_limit::{Gate, Limiter, Quota};
@@ -140,6 +141,7 @@ impl Auth {
             .map_err(|_| error)?;
         Ok(Self {
             service: Arc::new(Mutex::new(Service {
+                directory: directory::Directory::open(metadata).map_err(|_| error)?,
                 webauthn: config.webauthn,
                 connection,
                 registrations: Expiring::new(MAX_CHALLENGES, CHALLENGE_TTL),
@@ -173,7 +175,8 @@ fn routes(auth: Auth) -> Router {
             rate_limit::limit,
         ));
     Router::new()
-        .route("/auth/session", get(session))
+        .route("/auth/session", get(session).delete(logout))
+        .merge(directory::routes(auth.client_ip_header.clone()))
         .merge(register)
         .merge(login)
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -289,6 +292,7 @@ struct Authentication {
 }
 
 struct Service {
+    directory: directory::Directory,
     webauthn: Webauthn,
     connection: Connection,
     registrations: Expiring<Uuid, Registration>,
@@ -487,16 +491,32 @@ async fn login_finish(
 }
 
 async fn session(State(auth): State<Auth>, headers: HeaderMap) -> Result<StatusCode, Error> {
-    let token = headers
+    let token = bearer(&headers)?;
+    auth.run(move |service| service.authenticate(token))
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+}
+
+async fn logout(State(auth): State<Auth>, headers: HeaderMap) -> Result<StatusCode, Error> {
+    let token = bearer(&headers)?;
+    auth.run(move |service| {
+        service
+            .sessions
+            .take(&session_key(token), Instant::now())
+            .ok_or(Error::Rejected)
+    })
+    .await
+    .map(|_| StatusCode::NO_CONTENT)
+}
+
+fn bearer(headers: &HeaderMap) -> Result<Uuid, Error> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
         .and_then(|header| header.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .and_then(|(_, token)| Uuid::parse_str(token).ok())
-        .ok_or(Error::Rejected)?;
-    auth.run(move |service| service.authenticate(token))
-        .await
-        .map(|_| StatusCode::NO_CONTENT)
+        .ok_or(Error::Rejected)
 }
 
 #[cfg(test)]
