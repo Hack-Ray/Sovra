@@ -10,6 +10,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+sovra-ports = { path = "../../crates/sovra-ports" }
 sframe = { version = "=2.0.0", default-features = false, features = ["rust-crypto"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
