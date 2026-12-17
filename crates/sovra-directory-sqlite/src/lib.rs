@@ -18,6 +18,8 @@ pub const SCHEMA: &str = include_str!("../migrations/004_directory.sql");
 /// An error rolls the whole operation back.
 #[derive(Clone, Copy)]
 pub struct DeviceHooks {
+    /// Optional format constraint after (never instead of) domain signature checks.
+    pub validate_leaf: fn(Device, &KeyPackage) -> Result<(), DirectoryError>,
     pub enrolled: fn(&Connection, DeviceId) -> Result<(), DirectoryError>,
     pub revoked: fn(&Connection, DeviceId) -> Result<(), DirectoryError>,
 }
@@ -44,6 +46,7 @@ impl SqliteDirectory {
         Ok(Self {
             connection,
             hooks: DeviceHooks {
+                validate_leaf: |_, _| Ok(()),
                 enrolled: no_hook,
                 revoked: no_hook,
             },
@@ -144,11 +147,16 @@ impl SqliteDirectory {
         device: DeviceId,
         package: KeyPackage,
     ) -> Result<(), DirectoryError> {
+        let validate = self.hooks.validate_leaf;
         self.write(|db| {
             let mut directory = Directory::default();
             load_persona(db, &mut directory, persona)?;
             load_packages(db, &mut directory, persona, device, Some(package.id))?;
             directory.upload_key_package(account, persona, device, package.clone())?;
+            validate(
+                directory.device(persona, device).ok_or(DirectoryError)?,
+                &package,
+            )?;
             insert_package(db, device, &package)
         })
     }
@@ -159,6 +167,7 @@ impl SqliteDirectory {
         persona: PersonaId,
         device: DeviceId,
     ) -> Result<Option<KeyPackage>, DirectoryError> {
+        let validate = self.hooks.validate_leaf;
         self.write(|db| {
             let mut directory = Directory::default();
             load_persona(db, &mut directory, persona)?;
@@ -168,6 +177,10 @@ impl SqliteDirectory {
             load_packages(db, &mut directory, persona, device, None)?;
             let result = directory.take_key_package(requester, persona, device)?;
             if let Some(package) = &result {
+                validate(
+                    directory.device(persona, device).ok_or(DirectoryError)?,
+                    package,
+                )?;
                 if package.kind == PackageKind::OneTime {
                     consume(db, device, package.id)?;
                 }
@@ -183,6 +196,7 @@ impl SqliteDirectory {
         rotation: FallbackRotation,
         package: KeyPackage,
     ) -> Result<(), DirectoryError> {
+        let validate = self.hooks.validate_leaf;
         self.write(|db| {
             let mut directory = Directory::default();
             load_persona(db, &mut directory, persona)?;
@@ -195,6 +209,12 @@ impl SqliteDirectory {
             )?;
             directory.rotate_fallback(account, persona, rotation, package.clone())?;
             append_evidence(db, &directory, persona)?;
+            validate(
+                directory
+                    .device(persona, rotation.device)
+                    .ok_or(DirectoryError)?,
+                &package,
+            )?;
             consume(db, rotation.device, rotation.old_id)?;
             insert_package(db, rotation.device, &package)
         })

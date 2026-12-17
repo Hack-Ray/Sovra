@@ -15,6 +15,7 @@ pub const QUEUE_REVOCATIONS_SCHEMA: &str =
 /// same transaction as the device record.
 pub fn open_directory(connection: Connection) -> Result<SqliteDirectory, DirectoryError> {
     Ok(SqliteDirectory::new(connection)?.with_hooks(DeviceHooks {
+        validate_leaf: sovra_directory_mls::verify_leaf,
         enrolled: register,
         revoked: retire,
     }))

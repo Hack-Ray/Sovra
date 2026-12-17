@@ -4,6 +4,7 @@ members = [
     "crates/sovra-protocol",
     "crates/sovra-ports",
     "crates/sovra-directory",
+    "crates/sovra-directory-mls",
     "crates/sovra-directory-sqlite",
     "crates/sovra-queue",
     "crates/sovra-queue-sqlite",

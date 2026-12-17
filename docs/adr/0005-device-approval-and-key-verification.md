@@ -50,3 +50,9 @@
 
 - 一般訊息的寄件裝置須存在於群組名單與 leaf 登錄表。名單內但未登錄的裝置回傳 `UnregisteredSender`，收件清單只列出仍登錄的其他成員。SQLite 在同一讀取交易檢查群組與 leaf 登錄。
 - 撤銷後，有效成員仍可提交 MLS Remove。該 commit 完成前，撤銷裝置仍持有先前的 epoch 金鑰。遞送與續傳須檢查最新裝置狀態，並依 ADR-0002 清理待收紀錄。
+
+## 補充（#6，MLS 裝置識別）
+
+- 目錄中的 MLS 1.0 KeyPackage 使用 `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`。BasicCredential 的 identity 是 DeviceId 的 16 位元組大端序值。leaf 的 Ed25519 公鑰必須等於該裝置在核准鏈中的簽章公鑰。設定檔名稱不構成身分證明。
+- 伺服器在上傳、輪替與取用交易內檢查外層簽章及 MLS 套件，包含 leaf 與套件簽章、有效期、身分、公鑰及 last-resort 標記。伺服器不建立 MLS 群組或金鑰對。
+- 收件端以獨立驗證過的根裝置和已保存的紀錄前綴驗證目錄，再以 `sovra_directory_mls::verify_package` 驗證套件。驗證寄件者時必須同時比對經 MLS 驗證的裝置 ID 和 leaf 公鑰。舊的名稱憑證不能用作目錄裝置證明。信封比對及舊資料顯示由 #71 處理。
