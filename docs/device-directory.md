@@ -18,7 +18,7 @@
 
 呼叫端須由已驗證的 session 提供請求帳號。目錄在取用前檢查請求者角色的帳號歸屬，以及目標裝置是否屬於指定角色且仍有效。公開裝置紀錄與目錄的除錯輸出不含帳號映射。拒絕操作統一回報錯誤。
 
-正式接入前需實作限流與稽核，並驗證 MLS 套件格式與 leaf credential 綁定。
+收件端還須用 `sovra_directory_mls::verify_package` 驗證已核准的簽章公鑰與 MLS leaf 公鑰相同，並檢查 BasicCredential 內 16 位元組大端序的裝置 ID、有效期與保留套件標記。詳見 ADR-0005。
 
 同角色的有效裝置須簽署核准新裝置，單憑 passkey 登入無法核准。另一條途徑是事先產生的一次性登入碼（由 #72 實作）。兩者皆無時無法救回原角色，不提供身分重設、2FA 或其他復原證明。登出只結束工作階段，保留裝置與本機金鑰，重新登入沿用原裝置及 passkey。已撤銷的裝置不能恢復。
 
@@ -37,9 +37,27 @@
 | `POST /auth/login/start` | `login` | `flow` 與瀏覽器使用的 `options` |
 | `POST /auth/login/finish` | `flow` 與 `credential` | 工作階段 `token` 與剩餘秒數 `expires_in` |
 | `GET /auth/session` | `Authorization: Bearer <token>` | 有效時為 HTTP 204 |
+| `DELETE /auth/session` | `Authorization: Bearer <token>` | 只結束當前工作階段，成功回 204 |
 
 公開登入代號由伺服器隨機產生。它也是 WebAuthn 的公開 user handle，與資料庫的內部帳號 ID 獨立。客戶端需保留此代號供登入。註冊只可建立新帳號，憑證只會綁定成功驗證的註冊工作階段。登入後的憑證計數器與備份狀態以條件式寫入保存。
 
 挑戰由伺服器保留兩分鐘且只能使用一次。工作階段保留十五分鐘，伺服器只持有憑證雜湊。兩者在服務重啟時失效。註冊與登入各有獨立的進行中挑戰上限。對外公開服務前仍需在 HTTPS 入口設置請求限流。
 
 用 `cargo test -p sovra-bdd --test bdd --locked` 執行裝置目錄與 passkey 情境。測試使用軟體驗證器。實際使用時，passkey 私鑰留在使用者的驗證器。
+
+## 裝置目錄 HTTP 介面
+
+以下皆為 `POST`，必須帶有效工作階段的 `Authorization: Bearer <token>`。請求採 JSON，最大 64 KiB。角色、裝置和套件 ID 在 JSON 以標準連字號 UUID 字串表示，對應同一個大端序 u128。公鑰、簽章和套件內容都是位元組陣列。成功寫入回 204。所有回應均設為 `no-store`。
+
+| 路徑 | 欄位 | 行為 |
+| --- | --- | --- |
+| `/directory/prepare` | 空物件 | 回傳 `persona`，兩分鐘內僅原工作階段可用一次 |
+| `/directory/register` | `persona, device, signing_key, possession` | 第一台裝置對序號 1 簽署持有證明。只能初始化剛配置的角色 |
+| `/directory/enroll` | `registration` 為 register 的欄位，另帶 `log_seq, approver, approval` | 新裝置簽署該序號的持有證明，既有裝置簽署 v2 核准 |
+| `/directory/revoke` | `persona, device, revoker, log_seq, signature` | 撤銷指定裝置，使用 v2 撤銷證明 |
+| `/directory/log` | `persona` | 公開事件陣列，含 `event, version, device, log_seq` 及各事件的驗證證據 |
+| `/directory/upload` | `persona, device, id, last_resort, bytes, signature` | 上傳一般或首次保留套件 |
+| `/directory/rotate` | `upload` 為 upload 的欄位，另帶 `old_id, log_seq, signature` | 簽署替換證明，原子更新保留套件 |
+| `/directory/take` | 請求者角色 `requester` 及目標 `persona, device` | 回傳 `id, last_resort, bytes, signature`，無套件回 204 |
+
+共用的目錄額度每分鐘每來源 120 次、每帳號 60 次、全域 600 次，持續補充。來源規則沿用 passkey，IPv6 取 /64。超量回 429 及 `Retry-After`。無效工作階段回 401，無效 JSON 回 400，目錄拒絕統一回 403。稽核只記時間、固定路徑、狀態碼，成功取用請求另記已驗證的請求者角色 ID，不記帳號、工作階段、金鑰或內容。
