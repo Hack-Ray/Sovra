@@ -8,9 +8,9 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use rusqlite::Connection;
 use sovra_directory::{
     AccountId, Approval, Device, DirectoryError, Enrollment, FallbackRotation, KeyPackage,
-    LogPosition, PackageKind, PersonaId, Requester, Revocation, VerifiedDeviceLog,
+    LeafError, LogPosition, PackageKind, PersonaId, Requester, Revocation, VerifiedDeviceLog,
 };
-use sovra_directory_sqlite::{SqliteDirectory, SCHEMA};
+use sovra_directory_sqlite::{DeviceHooks, SqliteDirectory, SCHEMA};
 use sovra_protocol::DeviceId;
 
 const OWNER: AccountId = AccountId(u128::MAX - 8);
@@ -114,6 +114,61 @@ fn package(persona: PersonaId, id: u128, kind: PackageKind) -> KeyPackage {
         .sign(&package.signing_message(persona, device(ROOT).id))
         .to_bytes();
     package
+}
+
+#[test]
+fn only_lifetime_errors_are_skipped_and_skipped_packages_remain_reserved() {
+    let db = TestDb::new();
+    let root = device(ROOT).id;
+    let first = package(db.persona, 1, PackageKind::OneTime);
+    let second = package(db.persona, 2, PackageKind::OneTime);
+    let mut store = db.open();
+    store
+        .upload_key_package(OWNER, db.persona, root, first.clone())
+        .unwrap();
+
+    let mut checking = db.open().with_hooks(DeviceHooks {
+        validate_leaf: |_, pkg| match pkg.id {
+            1 => Err(LeafError::OutsideLifetime),
+            2 => Err(LeafError::Invalid),
+            _ => Ok(()),
+        },
+        enrolled: |_, _| Ok(()),
+        revoked: |_, _| Ok(()),
+    });
+    assert_eq!(
+        checking.take_key_package(db.requester(), db.persona, root),
+        Ok(None)
+    );
+    assert_eq!(
+        store.upload_key_package(OWNER, db.persona, root, first.clone()),
+        Err(DirectoryError)
+    );
+
+    store
+        .upload_key_package(OWNER, db.persona, root, second.clone())
+        .unwrap();
+    store
+        .upload_key_package(
+            OWNER,
+            db.persona,
+            root,
+            package(db.persona, 3, PackageKind::LastResort),
+        )
+        .unwrap();
+    assert_eq!(
+        checking.take_key_package(db.requester(), db.persona, root),
+        Err(DirectoryError)
+    );
+    // Reopen with both packages valid. A temporary lifetime failure (e.g.
+    // before not_before) and a later hard rejection must consume neither.
+    let mut reopened = db.open();
+    for expected in [first, second] {
+        assert_eq!(
+            reopened.take_key_package(db.requester(), db.persona, root),
+            Ok(Some(expected))
+        );
+    }
 }
 
 #[test]

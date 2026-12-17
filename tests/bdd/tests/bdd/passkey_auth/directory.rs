@@ -435,13 +435,7 @@ async fn valid_rotation(world: &mut PasskeyWorld) {
     let f = world.directory.as_mut().unwrap();
     f.check_history(client).await;
     f.take(client, f.fallback.as_ref()).await;
-    let replacement = f.package(1, 1, 8, true);
-    let record = f.rotate(client, &replacement, StatusCode::NO_CONTENT).await;
-    f.log
-        .update(&[f.log.events()[0], DeviceEvent::FallbackRotated(record)])
-        .unwrap();
-    f.check_history(client).await;
-    f.take(client, Some(&replacement)).await;
+    f.rotate_and_check(client).await;
     assert!(sovra_directory_mls::verify_package(
         &f.log,
         device(1).id,
@@ -451,6 +445,18 @@ async fn valid_rotation(world: &mut PasskeyWorld) {
 }
 
 impl Fixture {
+    async fn rotate_and_check(&mut self, client: &Client) {
+        let replacement = self.package(1, 1, 8, true);
+        let record = self
+            .rotate(client, &replacement, StatusCode::NO_CONTENT)
+            .await;
+        self.log
+            .update(&[self.log.events()[0], DeviceEvent::FallbackRotated(record)])
+            .unwrap();
+        self.check_history(client).await;
+        self.take(client, Some(&replacement)).await;
+    }
+
     // Model a previously accepted package after its lifetime elapsed, without
     // racing a wall-clock deadline or weakening the live upload checks.
     fn expired(&self, client: &Client, id: u128, fallback: bool) -> KeyPackage {
@@ -462,7 +468,13 @@ impl Fixture {
             .execute(
                 "INSERT INTO directory_packages (device_id, package_id, fallback, payload, signature)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![device(1).id.0.to_be_bytes(), id.to_be_bytes(), fallback, pkg.bytes, &pkg.signature[..]],
+                rusqlite::params![
+                    device(1).id.0.to_be_bytes(),
+                    id.to_be_bytes(),
+                    fallback,
+                    pkg.bytes,
+                    &pkg.signature[..],
+                ],
             )
             .unwrap();
         pkg
@@ -481,6 +493,10 @@ impl Fixture {
 async fn expired_head(world: &mut PasskeyWorld) {
     let client = world.client.as_ref().unwrap();
     let f = Fixture::new(client).await;
+    let expired = f.package_with_lifetime(1, 1, 1, false, Lifetime::init(1, 2));
+    client
+        .directory("upload", f.upload(&expired), StatusCode::FORBIDDEN)
+        .await;
     f.expired(client, 1, false);
     world.directory = Some(f);
 }
@@ -546,11 +562,8 @@ async fn rotate_expired_fallback(world: &mut PasskeyWorld) {
     let client = world.client.as_ref().unwrap();
     let f = world.directory.as_mut().unwrap();
     f.take(client, None).await;
-    let replacement = f.package(1, 1, 8, true);
-    let record = f.rotate(client, &replacement, StatusCode::NO_CONTENT).await;
-    f.log
-        .update(&[f.log.events()[0], DeviceEvent::FallbackRotated(record)])
-        .unwrap();
+    let expired = f.package_with_lifetime(1, 1, 8, true, Lifetime::init(1, 2));
+    f.rotate(client, &expired, StatusCode::FORBIDDEN).await;
     f.check_history(client).await;
-    f.take(client, Some(&replacement)).await;
+    f.rotate_and_check(client).await;
 }
