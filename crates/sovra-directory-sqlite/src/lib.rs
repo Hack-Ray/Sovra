@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use rusqlite::{params, Connection, TransactionBehavior};
 pub use sovra_directory::DirectoryError;
 use sovra_directory::{
-    AccountId, Device, DeviceEvent, Directory, Enrollment, FallbackRotation, KeyPackage,
+    AccountId, Device, DeviceEvent, Directory, Enrollment, FallbackRotation, KeyPackage, LeafError,
     LogPosition, PackageKind, PersonaBootstrap, PersonaId, Requester, Revocation, StoredPackage,
 };
 use sovra_protocol::DeviceId;
@@ -19,7 +19,7 @@ pub const SCHEMA: &str = include_str!("../migrations/004_directory.sql");
 #[derive(Clone, Copy)]
 pub struct DeviceHooks {
     /// Optional format constraint after (never instead of) domain signature checks.
-    pub validate_leaf: fn(Device, &KeyPackage) -> Result<(), DirectoryError>,
+    pub validate_leaf: fn(Device, &KeyPackage) -> Result<(), LeafError>,
     pub enrolled: fn(&Connection, DeviceId) -> Result<(), DirectoryError>,
     pub revoked: fn(&Connection, DeviceId) -> Result<(), DirectoryError>,
 }
@@ -175,17 +175,26 @@ impl SqliteDirectory {
                 load_persona(db, &mut directory, requester.persona)?;
             }
             load_packages(db, &mut directory, persona, device, None)?;
-            let result = directory.take_key_package(requester, persona, device)?;
-            if let Some(package) = &result {
-                validate(
-                    directory.device(persona, device).ok_or(DirectoryError)?,
-                    package,
-                )?;
-                if package.kind == PackageKind::OneTime {
-                    consume(db, device, package.id)?;
+            let signer = directory.device(persona, device).ok_or(DirectoryError)?;
+            while let Some(package) = directory.take_key_package(requester, persona, device)? {
+                match validate(signer, &package) {
+                    Ok(()) => {
+                        if package.kind == PackageKind::OneTime {
+                            consume(db, device, package.id)?;
+                        }
+                        return Ok(Some(package));
+                    }
+                    // take pops one-time packages only in this transaction's snapshot.
+                    // Preserve the ID and payload: the lifetime may not have begun yet.
+                    Err(LeafError::OutsideLifetime) => {
+                        if package.kind == PackageKind::LastResort {
+                            return Ok(None);
+                        }
+                    }
+                    Err(LeafError::Invalid) => return Err(DirectoryError),
                 }
             }
-            Ok(result)
+            Ok(None)
         })
     }
 

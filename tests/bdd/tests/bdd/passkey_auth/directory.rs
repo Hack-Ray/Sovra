@@ -1,5 +1,6 @@
 use super::*;
 use ed25519_dalek::{Signer, SigningKey};
+use openmls::prelude::Lifetime;
 use sovra_directory::{
     Approval, Device, DeviceEvent, Enrollment, FallbackRotation, KeyPackage, PackageKind,
     PersonaId, Revocation, VerifiedDeviceLog,
@@ -11,6 +12,7 @@ pub(super) struct Fixture {
     persona: PersonaId,
     log: VerifiedDeviceLog,
     fallback: Option<KeyPackage>,
+    regular: Option<KeyPackage>,
 }
 
 fn key(n: u8) -> SigningKey {
@@ -63,6 +65,7 @@ impl Fixture {
         let mut f = Self {
             persona,
             fallback: None,
+            regular: None,
             log: VerifiedDeviceLog::new(persona, device(1)),
         };
         let (first, req) = f.registration(1, 1);
@@ -260,6 +263,23 @@ fn directory_limit(world: &mut PasskeyWorld) {
 
 impl Fixture {
     fn package(&self, leaf_key: u8, identity: u8, package_id: u128, fallback: bool) -> KeyPackage {
+        self.package_with_lifetime(
+            leaf_key,
+            identity,
+            package_id,
+            fallback,
+            Lifetime::default(),
+        )
+    }
+
+    fn package_with_lifetime(
+        &self,
+        leaf_key: u8,
+        identity: u8,
+        package_id: u128,
+        fallback: bool,
+        lifetime: Lifetime,
+    ) -> KeyPackage {
         use openmls::prelude::{
             tls_codec::Serialize as _, BasicCredential, Ciphersuite, CredentialWithKey,
         };
@@ -276,7 +296,7 @@ impl Fixture {
             credential: BasicCredential::new(device(identity).id.0.to_be_bytes().to_vec()).into(),
             signature_key: signer.to_public_vec().into(),
         };
-        let mut builder = openmls::prelude::KeyPackage::builder();
+        let mut builder = openmls::prelude::KeyPackage::builder().key_package_lifetime(lifetime);
         if fallback {
             use openmls::prelude::{Capabilities, ExtensionType};
             builder = builder
@@ -428,4 +448,109 @@ async fn valid_rotation(world: &mut PasskeyWorld) {
         f.fallback.as_ref().unwrap()
     )
     .is_err());
+}
+
+impl Fixture {
+    // Model a previously accepted package after its lifetime elapsed, without
+    // racing a wall-clock deadline or weakening the live upload checks.
+    fn expired(&self, client: &Client, id: u128, fallback: bool) -> KeyPackage {
+        let pkg = self.package_with_lifetime(1, 1, id, fallback, Lifetime::init(1, 2));
+        self.log.verify_key_package(device(1).id, &pkg).unwrap();
+        assert!(sovra_directory_mls::verify_package(&self.log, device(1).id, &pkg).is_err());
+        rusqlite::Connection::open(&client.metadata)
+            .unwrap()
+            .execute(
+                "INSERT INTO directory_packages (device_id, package_id, fallback, payload, signature)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![device(1).id.0.to_be_bytes(), id.to_be_bytes(), fallback, pkg.bytes, &pkg.signature[..]],
+            )
+            .unwrap();
+        pkg
+    }
+
+    async fn upload_valid(&self, client: &Client, id: u128, fallback: bool) -> KeyPackage {
+        let pkg = self.package(1, 1, id, fallback);
+        client
+            .directory("upload", self.upload(&pkg), StatusCode::NO_CONTENT)
+            .await;
+        pkg
+    }
+}
+
+#[given("最小 ID 的一般套件已過期")]
+async fn expired_head(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = Fixture::new(client).await;
+    f.expired(client, 1, false);
+    world.directory = Some(f);
+}
+
+#[when("裝置另有有效的一般套件與保留套件")]
+async fn later_packages(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = world.directory.as_mut().unwrap();
+    f.regular = Some(f.upload_valid(client, 2, false).await);
+    f.fallback = Some(f.upload_valid(client, 3, true).await);
+}
+
+#[then("先取得有效的一般套件再取得保留套件")]
+async fn take_later_packages(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = world.directory.as_ref().unwrap();
+    f.take(client, f.regular.as_ref()).await;
+    f.take(client, f.fallback.as_ref()).await;
+}
+
+#[then("已過期與已取用的 ID 都不能上傳新套件")]
+async fn reject_reserved_ids(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = world.directory.as_ref().unwrap();
+    for id in [1, 2] {
+        let fresh = f.package(1, 1, id, false);
+        sovra_directory_mls::verify_package(&f.log, device(1).id, &fresh).unwrap();
+        client
+            .directory("upload", f.upload(&fresh), StatusCode::FORBIDDEN)
+            .await;
+    }
+    let fresh = f.upload_valid(client, 4, false).await;
+    f.take(client, Some(&fresh)).await;
+}
+
+#[when("其餘一般套件也過期且保留套件有效")]
+async fn expired_regulars(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = world.directory.as_mut().unwrap();
+    f.expired(client, 2, false);
+    f.fallback = Some(f.upload_valid(client, 3, true).await);
+}
+
+#[then("可重複取得有效的保留套件")]
+async fn take_valid_fallback(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = world.directory.as_ref().unwrap();
+    for _ in 0..2 {
+        f.take(client, f.fallback.as_ref()).await;
+    }
+}
+
+#[when("裝置只剩已過期的保留套件")]
+async fn expired_fallback(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let mut f = Fixture::new(client).await;
+    f.fallback = Some(f.expired(client, 7, true));
+    world.directory = Some(f);
+}
+
+#[then("取用回傳 204 且簽署輪替後能取得新保留套件")]
+async fn rotate_expired_fallback(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = world.directory.as_mut().unwrap();
+    f.take(client, None).await;
+    let replacement = f.package(1, 1, 8, true);
+    let record = f.rotate(client, &replacement, StatusCode::NO_CONTENT).await;
+    f.log
+        .update(&[f.log.events()[0], DeviceEvent::FallbackRotated(record)])
+        .unwrap();
+    f.check_history(client).await;
+    f.take(client, Some(&replacement)).await;
 }

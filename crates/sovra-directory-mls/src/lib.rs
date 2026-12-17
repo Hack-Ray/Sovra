@@ -1,9 +1,12 @@
 //! Public MLS evidence only. A device ID is its 16-byte big-endian value.
 use openmls::prelude::{
-    tls_codec::Deserialize as _, Ciphersuite, CredentialType, KeyPackageIn, ProtocolVersion,
+    tls_codec::Deserialize as _, Ciphersuite, CredentialType, KeyPackageIn, KeyPackageVerifyError,
+    ProtocolVersion,
 };
 use openmls_rust_crypto::RustCrypto;
-use sovra_directory::{Device, DirectoryError, KeyPackage, PackageKind, VerifiedDeviceLog};
+use sovra_directory::{
+    Device, DirectoryError, KeyPackage, LeafError, PackageKind, VerifiedDeviceLog,
+};
 use sovra_protocol::DeviceId;
 
 /// For recipients, combine a trusted local history with the MLS proofs. Never
@@ -14,15 +17,18 @@ pub fn verify_package(
     package: &KeyPackage,
 ) -> Result<(), DirectoryError> {
     log.verify_key_package(id, package)?;
-    verify_leaf(log.active_device(id).ok_or(DirectoryError)?, package)
+    verify_leaf(log.active_device(id).ok_or(DirectoryError)?, package).map_err(Into::into)
 }
 
 /// Additional validation after the directory checks the outer signature.
-pub fn verify_leaf(device: Device, package: &KeyPackage) -> Result<(), DirectoryError> {
+pub fn verify_leaf(device: Device, package: &KeyPackage) -> Result<(), LeafError> {
     let kp = KeyPackageIn::tls_deserialize_exact(&package.bytes)
-        .map_err(|_| DirectoryError)?
+        .map_err(|_| LeafError::Invalid)?
         .validate(&RustCrypto::default(), ProtocolVersion::Mls10)
-        .map_err(|_| DirectoryError)?;
+        .map_err(|err| match err {
+            KeyPackageVerifyError::InvalidLifetime => LeafError::OutsideLifetime,
+            _ => LeafError::Invalid,
+        })?;
     let leaf = kp.leaf_node();
     if kp.ciphersuite() != Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519
         || kp.last_resort() != (package.kind == PackageKind::LastResort)
@@ -30,7 +36,7 @@ pub fn verify_leaf(device: Device, package: &KeyPackage) -> Result<(), Directory
         || leaf.credential().serialized_content() != device.id.0.to_be_bytes()
         || leaf.signature_key().as_slice() != device.signing_key
     {
-        return Err(DirectoryError);
+        return Err(LeafError::Invalid);
     }
     Ok(())
 }
