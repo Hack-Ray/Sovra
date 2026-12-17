@@ -41,6 +41,20 @@ impl PersonaBootstrap {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DirectoryError;
 
+/// Only a lifetime failure allows a stored package to be skipped during take.
+/// New packages and recipient verification reject both errors.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeafError {
+    OutsideLifetime,
+    Invalid,
+}
+
+impl From<LeafError> for DirectoryError {
+    fn from(_: LeafError) -> Self {
+        DirectoryError
+    }
+}
+
 /// The account ID comes from the session. The directory validates the claimed
 /// requester persona belongs to that account before consuming any package.
 #[derive(Clone, Copy)]

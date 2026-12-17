@@ -1,4 +1,4 @@
-//! Per-source and global request limits for the unauthenticated passkey routes.
+//! Per-source and global request limits for passkey and directory routes.
 //! Kept as router middleware so an edge service can replace it later.
 
 use std::{
@@ -39,19 +39,19 @@ impl Quota {
     }
 }
 
-struct Usage {
+struct Usage<K> {
     global: Option<Instant>,
-    sources: HashMap<IpAddr, Instant>,
+    sources: HashMap<K, Instant>,
 }
 
-pub(super) struct Limiter {
+pub(super) struct Limiter<K = IpAddr> {
     per_source: Quota,
     global: Quota,
     capacity: usize,
-    usage: Mutex<Usage>,
+    usage: Mutex<Usage<K>>,
 }
 
-impl Limiter {
+impl<K: Copy + Eq + std::hash::Hash> Limiter<K> {
     pub(super) fn new(per_source: Quota, global: Quota) -> Self {
         Self {
             per_source,
@@ -66,7 +66,7 @@ impl Limiter {
 
     /// A rejected request consumes neither allowance, so one noisy source
     /// cannot drain the global one.
-    fn check(&self, source: IpAddr, now: Instant) -> Result<(), Duration> {
+    pub(super) fn check(&self, source: K, now: Instant) -> Result<(), Duration> {
         // A poisoned lock still holds usable counters.
         let mut usage = self
             .usage
@@ -130,15 +130,17 @@ pub(super) async fn limit(State(gate): State<Gate>, request: Request, next: Next
     let source = source(&request, gate.client_ip_header.as_ref());
     match gate.limiter.check(source, Instant::now()) {
         Ok(()) => next.run(request).await,
-        Err(wait) => {
-            let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, HeaderValue::from(seconds))],
-            )
-                .into_response()
-        }
+        Err(wait) => retry_after(wait),
     }
+}
+
+pub(super) fn retry_after(wait: Duration) -> Response {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, HeaderValue::from(seconds))],
+    )
+        .into_response()
 }
 
 #[cfg(test)]
