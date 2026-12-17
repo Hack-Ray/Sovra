@@ -2720,6 +2720,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "uuid",
  "webauthn-authenticator-rs",
 ]
 

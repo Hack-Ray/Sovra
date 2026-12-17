@@ -15,11 +15,14 @@ use webauthn_authenticator_rs::{
     softpasskey::SoftPasskey,
 };
 
+mod directory;
+
 const ORIGIN: &str = "https://sovra.test";
 
 #[derive(cucumber::World, Default)]
 pub struct PasskeyWorld {
     client: Option<Client>,
+    directory: Option<directory::Fixture>,
 }
 
 impl fmt::Debug for PasskeyWorld {
@@ -59,6 +62,13 @@ impl Client {
         connection
             .pragma_update(None, "user_version", sovra_server::METADATA_SCHEMA_VERSION)
             .unwrap();
+        for schema in [
+            sovra_sequencer_sqlite::REGISTRY_SCHEMA,
+            sovra_directory_sqlite::SCHEMA,
+            sovra_server::registry::QUEUE_REVOCATIONS_SCHEMA,
+        ] {
+            connection.execute_batch(schema).unwrap();
+        }
         drop(connection);
         let router = router(Config::new("sovra.test", ORIGIN).unwrap(), &metadata).unwrap();
         Self {

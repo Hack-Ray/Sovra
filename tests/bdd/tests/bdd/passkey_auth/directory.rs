@@ -1,0 +1,346 @@
+use super::*;
+use ed25519_dalek::{Signer, SigningKey};
+use sovra_directory::{
+    Approval, Device, DeviceEvent, Enrollment, KeyPackage, PackageKind, PersonaId, Revocation,
+    VerifiedDeviceLog,
+};
+use sovra_protocol::DeviceId;
+use uuid::Uuid;
+
+pub(super) struct Fixture {
+    persona: PersonaId,
+    log: VerifiedDeviceLog,
+}
+
+fn key(n: u8) -> SigningKey {
+    SigningKey::from_bytes(&[n; 32])
+}
+
+fn device(n: u8) -> Device {
+    Device {
+        id: DeviceId(u128::MAX - u128::from(n)),
+        signing_key: key(n).verifying_key().to_bytes(),
+    }
+}
+
+fn id(value: u128) -> Uuid {
+    Uuid::from_u128(value)
+}
+
+impl Client {
+    fn token(&self) -> &str {
+        self.session.as_ref().unwrap()["token"].as_str().unwrap()
+    }
+
+    async fn directory(&self, path: &str, body: Value, expected: StatusCode) -> Value {
+        let (status, result) = self
+            .request(
+                "POST",
+                &format!("/directory/{path}"),
+                Some(body),
+                Some(self.token()),
+            )
+            .await;
+        assert_eq!(status, expected, "{path}");
+        assert!(!result.to_string().contains("account"));
+        if status != StatusCode::OK {
+            assert!(result.is_null());
+        }
+        result
+    }
+}
+
+impl Fixture {
+    async fn new(client: &Client) -> Self {
+        let prepare = client.directory("prepare", json!({}), StatusCode::OK).await;
+        let persona = PersonaId(
+            serde_json::from_value::<Uuid>(prepare["persona"].clone())
+                .unwrap()
+                .as_u128(),
+        );
+        assert_eq!(prepare, json!({"persona":id(persona.0)}));
+        let mut f = Self {
+            persona,
+            log: VerifiedDeviceLog::new(persona, device(1)),
+        };
+        let (first, req) = f.registration(1, 1);
+        client
+            .directory("register", req, StatusCode::NO_CONTENT)
+            .await;
+        f.log.update(&[DeviceEvent::Enrolled(first)]).unwrap();
+        f.check_history(client).await;
+        f
+    }
+
+    fn registration(&self, n: u8, log_seq: u64) -> (Enrollment, Value) {
+        let device = device(n);
+        let possession_sig = key(n)
+            .sign(&device.possession_message(self.persona, log_seq))
+            .to_bytes();
+        (
+            Enrollment {
+                device,
+                approval: None,
+                possession_sig,
+                log_seq,
+            },
+            json!({"persona":id(self.persona.0),"device":id(device.id.0),"signing_key":device.signing_key,"possession":&possession_sig[..]}),
+        )
+    }
+
+    async fn check_history(&self, client: &Client) {
+        let result = client
+            .directory("log", json!({"persona":id(self.persona.0)}), StatusCode::OK)
+            .await;
+        let expected:Vec<_> = self.log.events().iter().map(|event|match event {
+            DeviceEvent::Enrolled(e) | DeviceEvent::EnrolledV2(e) => json!({
+                "event":"enrolled","version": if e.approval.is_some(){2}else{1},
+                "device":id(e.device.id.0),"signing_key":e.device.signing_key,
+                "possession":&e.possession_sig[..],"log_seq":e.log_seq,
+                "approver":e.approval.map(|a|id(a.approver_device_id.0)),
+                "approval":e.approval.as_ref().map(|a|&a.approval_sig[..])
+            }),
+            DeviceEvent::RevokedV2(e) => json!({"event":"revoked","version":2,
+                "device":id(e.device.0),"revoker":id(e.revoker.0),"log_seq":e.log_seq,"signature":&e.signature[..]}),
+            _=>panic!("unexpected fixture event"),
+        }).collect();
+        assert_eq!(result, Value::Array(expected));
+    }
+
+    async fn approve(&mut self, client: &Client, expected: StatusCode) {
+        let position = self.log.next_log_position().unwrap();
+        let (mut record, registration) = self.registration(2, position.seq);
+        let approver = device(1).id;
+        let approval_sig = key(1)
+            .sign(
+                &record
+                    .device
+                    .approval_message_v2(self.persona, position, approver),
+            )
+            .to_bytes();
+        let req = json!({"registration":registration,"approver":id(approver.0),"approval":&approval_sig[..],"log_seq":position.seq});
+        client.directory("enroll", req, expected).await;
+        record.approval = Some(Approval {
+            approver_device_id: approver,
+            approval_sig,
+        });
+        let mut events = self.log.events().to_vec();
+        events.push(DeviceEvent::EnrolledV2(record));
+        assert_eq!(
+            self.log.update(&events).is_ok(),
+            expected == StatusCode::NO_CONTENT
+        );
+    }
+}
+
+#[when("角色的最後一台裝置簽署撤銷後嘗試加入新裝置")]
+async fn revoke_and_retry(world: &mut PasskeyWorld) {
+    let client = world.client.as_mut().unwrap();
+    let mut f = Fixture::new(client).await;
+    let position = f.log.next_log_position().unwrap();
+    let root = device(1).id;
+    let mut rev = Revocation {
+        device: root,
+        revoker: root,
+        signature: [0; 64],
+        log_seq: position.seq,
+    };
+    rev.signature = key(1)
+        .sign(&rev.signing_message_v2(f.persona, position.previous_hash))
+        .to_bytes();
+    client.directory("revoke",json!({"persona":id(f.persona.0),"device":id(root.0),"revoker":id(root.0),"signature":&rev.signature[..],"log_seq":position.seq}),StatusCode::NO_CONTENT).await;
+    f.log
+        .update(&[f.log.events()[0], DeviceEvent::RevokedV2(rev)])
+        .unwrap();
+    client.login().await;
+    client
+        .directory("register", f.registration(2, 1).1, StatusCode::FORBIDDEN)
+        .await;
+    f.approve(client, StatusCode::FORBIDDEN).await;
+    world.directory = Some(f);
+}
+
+#[then("目錄拒絕重新初始化與已撤銷裝置的核准且紀錄不變")]
+async fn still_revoked(world: &mut PasskeyWorld) {
+    let f = world.directory.as_ref().unwrap();
+    assert!(f.log.active_device(device(1).id).is_none());
+    f.check_history(world.client.as_ref().unwrap()).await;
+}
+
+#[when("客戶端透過目錄端點提交同角色有效裝置簽署的核准")]
+async fn approve(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let mut f = Fixture::new(client).await;
+    f.approve(client, StatusCode::NO_CONTENT).await;
+    world.directory = Some(f);
+}
+
+#[then("公開紀錄可驗證新裝置且回應不含帳號對應")]
+async fn public_evidence(world: &mut PasskeyWorld) {
+    let f = world.directory.as_ref().unwrap();
+    assert_eq!(f.log.active_device(device(2).id), Some(device(2)));
+    f.check_history(world.client.as_ref().unwrap()).await;
+}
+
+#[when("已登錄裝置的使用者登出再以原 passkey 登入")]
+async fn logout(world: &mut PasskeyWorld) {
+    let client = world.client.as_mut().unwrap();
+    world.directory = Some(Fixture::new(client).await);
+    let token = client.token().to_owned();
+    assert_eq!(
+        client
+            .request("DELETE", "/auth/session", None, Some(&token))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    client.login().await;
+    client.replay_status = Some(
+        client
+            .request("POST", "/directory/prepare", Some(json!({})), Some(&token))
+            .await
+            .0,
+    );
+}
+
+#[then("舊工作階段已失效且原裝置仍在")]
+async fn retained(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    assert_eq!(client.replay_status, Some(StatusCode::UNAUTHORIZED));
+    world
+        .directory
+        .as_ref()
+        .unwrap()
+        .check_history(client)
+        .await;
+}
+
+#[when("已登入的客戶端連續查詢裝置目錄直到超過限制")]
+async fn directory_flood(world: &mut PasskeyWorld) {
+    let client = world.client.as_mut().unwrap();
+    for _ in 0..80 {
+        let mut request = Request::post("/directory/log")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {}", client.token()))
+            .body(Body::from(json!({"persona":id(0)}).to_string()))
+            .unwrap();
+        request.extensions_mut().insert(ConnectInfo(client.source));
+        let response = client.router.clone().oneshot(request).await.unwrap();
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            client.limited.push((
+                response.status(),
+                response.headers().contains_key(header::RETRY_AFTER),
+            ));
+            break;
+        }
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+#[then("目錄回應限流和重試時間")]
+fn directory_limit(world: &mut PasskeyWorld) {
+    assert_eq!(
+        world.client.as_ref().unwrap().limited,
+        [(StatusCode::TOO_MANY_REQUESTS, true)]
+    );
+}
+
+impl Fixture {
+    fn package(&self, leaf_key: u8, identity: u8, package_id: u128, fallback: bool) -> KeyPackage {
+        use openmls::prelude::{
+            tls_codec::Serialize as _, BasicCredential, Ciphersuite, CredentialWithKey,
+        };
+        use openmls_basic_credential::SignatureKeyPair;
+        use openmls_rust_crypto::OpenMlsRustCrypto;
+
+        let suite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+        let signer = SignatureKeyPair::from_raw(
+            suite.signature_algorithm(),
+            key(leaf_key).to_bytes().to_vec(),
+            device(leaf_key).signing_key.to_vec(),
+        );
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(device(identity).id.0.to_be_bytes().to_vec()).into(),
+            signature_key: signer.to_public_vec().into(),
+        };
+        let mut builder = openmls::prelude::KeyPackage::builder();
+        if fallback {
+            builder = builder.mark_as_last_resort();
+        }
+        let bundle = builder
+            .build(suite, &OpenMlsRustCrypto::default(), &signer, credential)
+            .unwrap();
+        let mut package = KeyPackage {
+            id: package_id,
+            kind: if fallback {
+                PackageKind::LastResort
+            } else {
+                PackageKind::OneTime
+            },
+            bytes: bundle.key_package().tls_serialize_detached().unwrap(),
+            signature: [0; 64],
+        };
+        package.signature = key(1)
+            .sign(&package.signing_message(self.persona, device(1).id))
+            .to_bytes();
+        package
+    }
+
+    fn upload(&self, package: &KeyPackage) -> Value {
+        json!({"persona":id(self.persona.0),"device":id(device(1).id.0),
+            "id":id(package.id),"last_resort":package.kind==PackageKind::LastResort,
+            "bytes":package.bytes,"signature":&package.signature[..]})
+    }
+
+    async fn take(&self, client: &Client, expected: Option<&KeyPackage>) {
+        let req = json!({"requester":id(self.persona.0),"persona":id(self.persona.0),"device":id(device(1).id.0)});
+        let Some(pkg) = expected else {
+            client.directory("take", req, StatusCode::NO_CONTENT).await;
+            return;
+        };
+        let result = client.directory("take", req, StatusCode::OK).await;
+        assert_eq!(
+            result,
+            json!({
+                "id":id(pkg.id),"last_resort":pkg.kind==PackageKind::LastResort,
+                "bytes":pkg.bytes,"signature":&pkg.signature[..]
+            })
+        );
+        sovra_directory_mls::verify_package(&self.log, device(1).id, pkg).unwrap();
+    }
+}
+
+#[when("已核准裝置為不同 leaf 公鑰或身分的 MLS 套件簽署外層簽章")]
+async fn invalid_mls(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = Fixture::new(client).await;
+    for package in [f.package(2, 1, 1, false), f.package(1, 2, 1, false)] {
+        f.log.verify_key_package(device(1).id, &package).unwrap();
+        assert!(sovra_directory_mls::verify_package(&f.log, device(1).id, &package).is_err());
+        client
+            .directory("upload", f.upload(&package), StatusCode::FORBIDDEN)
+            .await;
+    }
+    world.directory = Some(f);
+}
+
+#[then("目錄與收件端都拒絕錯配且正確套件只能取用一次")]
+async fn valid_mls(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = world.directory.as_ref().unwrap();
+    f.take(client, None).await;
+    let package = f.package(1, 1, 1, false);
+    client
+        .directory("upload", f.upload(&package), StatusCode::NO_CONTENT)
+        .await;
+    let mut spoof = f.upload(&package);
+    spoof["account_id"] = json!(id(777));
+    client
+        .directory("upload", spoof, StatusCode::BAD_REQUEST)
+        .await;
+    f.take(client, Some(&package)).await;
+    f.take(client, None).await;
+    client
+        .directory("upload", f.upload(&package), StatusCode::FORBIDDEN)
+        .await;
+}
