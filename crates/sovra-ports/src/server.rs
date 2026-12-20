@@ -94,8 +94,9 @@ pub enum Frame {
     /// Server -> device: a commit lost the epoch race; resync and retry.
     Conflict { id: MessageId, current: Epoch },
     /// Server -> device: deliver an envelope at its log position.
-    /// `epoch_bound` is the latest epoch the sequencer had accepted when the
-    /// group log already covered `seq`; no honest envelope there is newer.
+    /// `epoch_bound` is the epoch the sequencer had accepted when the group
+    /// log reached `seq`: the epoch after every commit at or before `seq`,
+    /// none after it. No honest envelope at `seq` claims a newer epoch.
     Deliver {
         seq: Seq,
         epoch_bound: Epoch,

@@ -9,7 +9,7 @@ use sovra_gateway::{Account, Accounts, DeviceKey, Devices, Outbox, Overflow, Una
 use sovra_ports::server::{
     Connection, Frame, Inbound, Outbound, PortError, SessionToken, Transport,
 };
-use sovra_protocol::{DeviceId, Envelope, GroupId, MessageId, Seq};
+use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, GroupId, MessageId, Seq};
 use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError, Recorded};
 use tokio::sync::mpsc;
 
@@ -157,6 +157,17 @@ impl Queue for MemoryQueue {
         self.deactivated.insert(device);
         self.cursors.retain(|(_, member), _| *member != device);
         Ok(())
+    }
+
+    fn handshakes_after(&self, group: GroupId, after: Seq) -> Result<Vec<Seq>, QueueError> {
+        Ok(self
+            .logs
+            .get(&group)
+            .into_iter()
+            .flatten()
+            .filter(|(seq, envelope)| *seq > after && envelope.kind == EnvelopeKind::Handshake)
+            .map(|(seq, _)| *seq)
+            .collect())
     }
 
     fn recorded(&self, group: GroupId, id: MessageId) -> Result<Option<Recorded>, QueueError> {

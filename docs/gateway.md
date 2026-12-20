@@ -45,7 +45,7 @@ Gateway 把連線綁定到一台已核准的裝置，將寄出的信封交給 se
 
 `deliver` 帶序號 `seq`、信封與 `epoch_bound`。遞送一律從佇列讀取，依序號遞增，不跳號。
 
-- **epoch 上限**：`epoch_bound` 是遞送時 sequencer 已接受的最新 epoch。commit 的接受與寫入佇列和這次讀取在同一序列中進行，因此上限涵蓋佇列內此序號以前的所有紀錄。誠實寄件者的信封不會超過它。
+- **epoch 上限**：`epoch_bound` 是群組紀錄寫到該序號時 sequencer 已接受的 epoch：該序號以前（含）的 commit 都已計入，之後的都未計入。gateway 以遞送當下的 epoch，減去佇列中排在該序號之後的交握數，再減去已接受但尚未寫入佇列的 commit 數求得（`Queue::handshakes_after`），不改佇列 schema。誠實寄件者在該序號的信封不會超過它。例如 epoch 0 時的訊息排在序號 1、之後被接受的 commit 排在序號 2，序號 1 的上限是 0，序號 2 的上限是 1。理由與剪除時的行為見 ADR-0008 補充。
 - **依種類分流**：`kind` 為 `handshake` 的遞送交給 `applyCommit`，`application` 交給 `receiveMessage`（`web/src/messages/browser.ts` 的 `receiveDelivery`）。commit 的操作 ID 使用 `commit:v1:` 前綴，worker 只允許 `applyCommit` 使用這個前綴。
 - **收件判定**：一般訊息宣稱的 epoch 比本機群組新時，若本機已達 `epoch_bound`，存為不可讀紀錄後確認；未達上限則保留待重試。上限只影響重試或不可讀的判定，不計入操作結果的摘要。
 
@@ -53,16 +53,18 @@ Gateway 把連線綁定到一台已核准的裝置，將寄出的信封交給 se
 
 | 設定 | 預設 | 說明 |
 | --- | --- | --- |
-| `Limits::batch` | 64 則 | 每次補送的上限，由 `resume`、`ack` 或新訊息觸發 |
-| `Limits::batch_bytes` | 1 MiB | 每次補送的密文位元組上限，第一則一定送出 |
-| `Limits::max_unacked` | 256 則 | 每個群組尚未確認的遞送上限（未確認視窗），達到後等 `ack` |
-| `Limits::max_unacked_bytes` | 4 MiB | 未確認視窗的密文位元組上限；視窗為空時一定送出一則 |
+| `Limits::batch` | 64 則 | 每次補送時每個群組的上限，由 `resume`、`ack` 或新訊息觸發 |
+| `Limits::batch_bytes` | 1 MiB | 每次補送時每個群組的密文位元組上限，第一則一定送出 |
+| `Limits::max_unacked` | 256 則 | 每條連線尚未確認的遞送上限（未確認視窗），所有群組共用，達到後等 `ack` |
+| `Limits::max_unacked_bytes` | 4 MiB | 未確認視窗的密文位元組上限，所有群組共用；視窗為空時一定送出一則 |
 | `Limits::stall_secs` | 60 秒 | 視窗已滿、仍有訊息等待，且這段時間沒有任何 `ack`，視為停滯 |
 | `Settings::reply_frames` | 64 個訊框 | 送出緩衝中留給回應（`accepted`、`rejected` 等）的空間 |
 | `Settings::sweep_interval` | 1 秒 | 檢查停滯視窗的間隔 |
 | WebSocket 單則訊息 | 1 MiB | JSON 中位元組陣列約放大四倍 |
 
-每條連線的送出緩衝容量由未確認視窗導出（`outbox_capacity`）：訊框數為 `max_unacked + reply_frames`，位元組數為 `max_unacked_bytes` 加一則最大信封，再加每個訊框的固定額外量。遞送一律受未確認視窗限制，因此遞送本身不會讓緩衝溢出。頻寬受限但持續確認的 client 只會等待，不會被斷線。
+每條連線的送出緩衝容量由未確認視窗導出（`outbox_capacity`）：訊框數為 `max_unacked + reply_frames`，位元組數為 `max_unacked_bytes` 加一則最大信封，再加每個訊框的固定額外量。遞送一律受這條連線的未確認視窗限制，不論續傳幾個群組，遞送本身都不會讓緩衝溢出。
+
+視窗有空位時，各群組輪流補送：每輪每個群組送一則，直到視窗滿或沒有待送訊息；每次補送都從上次先服務的群組的下一個開始。某個群組積了大量訊息時，其他群組仍會穿插送出。頻寬受限但持續確認的 client 只會等待，不會被斷線。
 
 client 停止讀取或停止確認時，視窗會填滿，新訊息留在佇列。視窗持續滿載、仍有訊息等待，且 `stall_secs` 內沒有任何 `ack`，伺服器就丟棄送出緩衝並直接關閉連線，不另送拒絕訊框。每次 `ack` 都會重設計時。client 不讀取回應、讓回應超過 `reply_frames` 時，也會因緩衝溢出被關閉。游標只在 `ack` 時推進，所以重連後 `resume` 會從游標補齊，不會漏訊息。
 

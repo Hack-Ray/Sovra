@@ -292,3 +292,20 @@ fn append_commit_skips_deactivated_devices_and_rolls_back_as_a_unit() {
     );
     assert_eq!(q.pending(GROUP, B, 10).unwrap().len(), 1);
 }
+
+#[test]
+fn handshakes_after_lists_commit_positions_still_in_the_queue() {
+    let mut q = queue(10);
+    q.append(envelope(A, 1, EnvelopeKind::Application)).unwrap();
+    q.append(envelope(A, 2, EnvelopeKind::Handshake)).unwrap();
+    q.append(envelope(A, 3, EnvelopeKind::Application)).unwrap();
+    q.append(envelope(A, 4, EnvelopeKind::Handshake)).unwrap();
+    assert_eq!(q.handshakes_after(GROUP, Seq(0)), Ok(vec![Seq(2), Seq(4)]));
+    assert_eq!(q.handshakes_after(GROUP, Seq(2)), Ok(vec![Seq(4)]));
+    assert_eq!(q.handshakes_after(GROUP, Seq(4)), Ok(vec![]));
+    // A commit every other device has acknowledged is pruned; positions
+    // still pending for C keep theirs.
+    q.ack(GROUP, B, Seq(4)).unwrap();
+    q.ack(GROUP, C, Seq(1)).unwrap();
+    assert_eq!(q.handshakes_after(GROUP, Seq(1)), Ok(vec![Seq(2), Seq(4)]));
+}

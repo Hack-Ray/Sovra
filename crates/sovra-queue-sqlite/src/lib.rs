@@ -445,6 +445,28 @@ impl Queue for SqliteQueue {
         tx.commit().map_err(io_error)
     }
 
+    fn handshakes_after(&self, group: GroupId, after: Seq) -> Result<Vec<Seq>, QueueError> {
+        let after = i64::try_from(after.0).unwrap_or(i64::MAX);
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT seq FROM queue_handshake WHERE group_id = ?1 AND seq > ?2 ORDER BY seq",
+            )
+            .map_err(io_error)?;
+        let rows = statement
+            .query_map(params![group.0.to_be_bytes(), after], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(io_error)?;
+        rows.map(|row| {
+            let seq = row.map_err(io_error)?;
+            u64::try_from(seq)
+                .map(Seq)
+                .map_err(|_| QueueError::Unavailable)
+        })
+        .collect()
+    }
+
     fn recorded(&self, group: GroupId, id: MessageId) -> Result<Option<Recorded>, QueueError> {
         let row = self
             .connection

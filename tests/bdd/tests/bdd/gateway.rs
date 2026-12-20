@@ -65,7 +65,7 @@ struct Connection {
 #[derive(Default)]
 struct Setup {
     devices: Vec<(String, String)>,
-    group: Option<(String, Vec<String>)>,
+    groups: Vec<(String, Vec<String>)>,
 }
 
 #[derive(cucumber::World)]
@@ -82,6 +82,7 @@ pub struct GatewayWorld {
     probe: Option<TestOutbox>,
     admitted: Vec<bool>,
     batched: Vec<(Seq, String)>,
+    max_queued: usize,
     driver: Option<DriverHarness>,
 }
 
@@ -107,6 +108,7 @@ impl GatewayWorld {
             probe: None,
             admitted: vec![],
             batched: vec![],
+            max_queued: 0,
             driver: None,
         }
     }
@@ -135,7 +137,7 @@ impl GatewayWorld {
         }
         let mut sequencer = InMemorySequencer::new(MembershipLimits::default(), leaves);
         let mut queue = MemoryQueue::default();
-        if let Some((group, members)) = &self.setup.group {
+        for (group, members) in &self.setup.groups {
             let ids: Vec<_> = members.iter().map(|alias| device_id(alias)).collect();
             sequencer
                 .create_group(group_id(group), ids[0], &ids)
@@ -239,11 +241,23 @@ impl GatewayWorld {
     }
 
     fn envelope(&mut self, alias: &str, sender: &str, kind: EnvelopeKind, epoch: u64) -> Envelope {
+        let group = self.group();
+        self.envelope_in(group, alias, sender, kind, epoch)
+    }
+
+    fn envelope_in(
+        &mut self,
+        group: GroupId,
+        alias: &str,
+        sender: &str,
+        kind: EnvelopeKind,
+        epoch: u64,
+    ) -> Envelope {
         let id = message_id(alias);
         self.messages.insert(id, alias.to_owned());
         Envelope {
             id,
-            group: group_id(&self.setup.group.as_ref().expect("group").0),
+            group,
             sender: device_id(sender),
             kind,
             epoch: Epoch(epoch),
@@ -252,7 +266,7 @@ impl GatewayWorld {
     }
 
     fn group(&self) -> GroupId {
-        group_id(&self.setup.group.as_ref().expect("group").0)
+        group_id(&self.setup.groups.first().expect("group").0)
     }
 
     fn deliveries(&self, device: &str) -> Vec<(Seq, Epoch, Envelope)> {
@@ -323,7 +337,8 @@ fn approved_devices(world: &mut GatewayWorld, account: String, devices: String) 
 
 #[given(regex = r#"^群組 "(\w+)" 在 epoch 0，成員是 (.+)$"#)]
 fn define_group(world: &mut GatewayWorld, group: String, members: String) {
-    world.setup.group = Some((group, quoted(&members)));
+    assert!(world.core.is_none(), "define groups before connecting");
+    world.setup.groups.push((group, quoted(&members)));
 }
 
 #[given(regex = r"^每條連線的未確認上限是 (\d+) 則$")]
@@ -442,6 +457,7 @@ fn disconnect(world: &mut GatewayWorld, device: String) {
 }
 
 #[given(regex = r#"^"(\w+)" 停止讀取$"#)]
+#[when(regex = r#"^"(\w+)" 停止讀取$"#)]
 fn stop_reading(world: &mut GatewayWorld, device: String) {
     world.connection(&device).outbox.stop_reading();
 }
@@ -623,7 +639,7 @@ fn probe_closed_with(world: &mut GatewayWorld, label: String) {
     assert_eq!(last_refusal(&world.probe().frames()), Some(refusal(&label)));
 }
 
-#[then(regex = r#"^"(\w+)" 的連線因送出緩衝已滿被關閉$"#)]
+#[then(regex = r#"^"(\w+)" 的連線因停滯逾時被關閉$"#)]
 fn closed_on_overflow(world: &mut GatewayWorld, device: String) {
     let connection = world.connection(&device);
     assert!(connection.outbox.is_closed());
@@ -999,4 +1015,90 @@ fn slow_reader(
     while read_and_ack(world) {
         advance(world, seconds);
     }
+}
+
+#[when(regex = r#"^"(\w+)" 在群組 "(\w+)" 送出 (\d+) 則一般訊息$"#)]
+fn send_many_in(world: &mut GatewayWorld, device: String, group: String, count: usize) {
+    for n in 1..=count {
+        let envelope = world.envelope_in(
+            group_id(&group),
+            &format!("{group}{n}"),
+            &device,
+            EnvelopeKind::Application,
+            0,
+        );
+        world.handle(&device, Frame::Send(envelope));
+    }
+}
+
+#[when(regex = r#"^"(\w+)" 每次只讀一則並逐則確認，直到沒有遞送$"#)]
+fn read_one_by_one(world: &mut GatewayWorld, device: String) {
+    world.connection(&device).outbox.stop_reading();
+    loop {
+        let outbox = world.connection(&device).outbox.clone();
+        world.max_queued = world.max_queued.max(outbox.queued());
+        let Some(frame) = outbox.read_one() else {
+            break;
+        };
+        let Frame::Deliver { seq, envelope, .. } = frame else {
+            continue;
+        };
+        let alias = alias_of(envelope.id, &world.messages);
+        world.batched.push((seq, alias));
+        world.handle(
+            &device,
+            Frame::Ack {
+                group: envelope.group,
+                upto: seq,
+            },
+        );
+    }
+}
+
+#[then(regex = r#"^"(\w+)" 從群組 "(\w+)" 與 "(\w+)" 各依序收到 (\d+) 則，沒有遺漏或重複$"#)]
+fn received_per_group(
+    world: &mut GatewayWorld,
+    _device: String,
+    first: String,
+    second: String,
+    count: u64,
+) {
+    for group in [first, second] {
+        let got: Vec<_> = world
+            .batched
+            .iter()
+            .filter(|(_, alias)| alias.starts_with(group.as_str()))
+            .cloned()
+            .collect();
+        let expected: Vec<_> = (1..=count)
+            .map(|n| (Seq(n), format!("{group}{n}")))
+            .collect();
+        assert_eq!(got, expected, "group {group}");
+    }
+    assert_eq!(world.batched.len() as u64, 2 * count);
+}
+
+#[then(regex = r"^送出緩衝裡的遞送從未超過 (\d+) 則$")]
+fn never_over_window(world: &mut GatewayWorld, deliveries: usize) {
+    assert!(world.max_queued > 0);
+    assert!(world.max_queued <= deliveries, "{}", world.max_queued);
+}
+
+#[then(regex = r#"^群組 "(\w+)" 與 "(\w+)" 輪流補送，前 (\d+) 則遞送兩個群組都有$"#)]
+fn interleaved(world: &mut GatewayWorld, first: String, second: String, within: usize) {
+    let head = &world.batched[..within];
+    for group in [first, second] {
+        assert!(
+            head.iter()
+                .any(|(_, alias)| alias.starts_with(group.as_str())),
+            "{group} starved: {head:?}"
+        );
+    }
+    // Neither group finishes before the other has made real progress.
+    let switches = world
+        .batched
+        .windows(2)
+        .filter(|pair| pair[0].1.as_bytes()[0] != pair[1].1.as_bytes()[0])
+        .count();
+    assert!(switches >= world.batched.len() / 4, "{switches} switches");
 }

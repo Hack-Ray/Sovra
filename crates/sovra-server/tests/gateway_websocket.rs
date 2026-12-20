@@ -23,6 +23,7 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 const GROUP: GroupId = GroupId(0x47);
+const OTHER: GroupId = GroupId(0x48);
 const A: DeviceId = DeviceId(0xA1);
 const B: DeviceId = DeviceId(0xB1);
 const WAIT: Duration = Duration::from_secs(30);
@@ -61,8 +62,10 @@ fn sqlite_queue() -> SqliteQueue {
         ))
         .unwrap();
     let mut queue = SqliteQueue::from_connection(connection, 10_000).unwrap();
-    for device in [A, B] {
-        queue.add_member(GROUP, device).unwrap();
+    for group in [GROUP, OTHER] {
+        for device in [A, B] {
+            queue.add_member(group, device).unwrap();
+        }
     }
     queue
 }
@@ -80,6 +83,7 @@ fn sqlite_sequencer() -> SqliteSequencer {
     }
     let mut sequencer = SqliteSequencer::new(connection, MembershipLimits::default()).unwrap();
     sequencer.create_group(GROUP, A, &[A, B]).unwrap();
+    sequencer.create_group(OTHER, A, &[A, B]).unwrap();
     sequencer
 }
 
@@ -162,9 +166,13 @@ impl Client {
     }
 
     async fn post(&mut self, sender: DeviceId, id: u128, size: usize) -> Seq {
+        self.post_in(GROUP, sender, id, size).await
+    }
+
+    async fn post_in(&mut self, group: GroupId, sender: DeviceId, id: u128, size: usize) -> Seq {
         let envelope = Envelope {
             id: MessageId(id),
-            group: GROUP,
+            group,
             sender,
             kind: EnvelopeKind::Application,
             epoch: Epoch(0),
@@ -326,6 +334,55 @@ async fn a_client_that_reads_and_acknowledges_one_at_a_time_stays_connected() {
         .await;
     }
     let _a = sender.await.unwrap();
+    assert!(b.quiet().await, "still connected and nothing extra arrives");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_groups_share_one_window_and_are_served_in_turn() {
+    const COUNT: u64 = 150;
+    let limits = Limits {
+        max_unacked: 16,
+        ..Limits::default()
+    };
+    // Room for a full window and a few answers only: a per-group window
+    // would overflow this buffer.
+    let settings = Settings {
+        reply_frames: 4,
+        ..Settings::default()
+    };
+    let address = start(limits, settings).await;
+    let mut a = Client::connect(address, A).await;
+    for n in 1..=COUNT {
+        a.post_in(GROUP, A, u128::from(n), 256).await;
+        a.post_in(OTHER, A, 1_000 + u128::from(n), 256).await;
+    }
+
+    let mut b = Client::connect(address, B).await;
+    b.send(Frame::Resume { group: GROUP }).await;
+    b.send(Frame::Resume { group: OTHER }).await;
+    let mut received: Vec<(GroupId, Seq)> = vec![];
+    while received.len() < 2 * COUNT as usize {
+        let Some(Frame::Deliver { seq, envelope, .. }) = b.next().await else {
+            panic!("connection closed after {} deliveries", received.len());
+        };
+        received.push((envelope.group, seq));
+        b.send(Frame::Ack {
+            group: envelope.group,
+            upto: seq,
+        })
+        .await;
+    }
+    for group in [GROUP, OTHER] {
+        let seqs: Vec<_> = received
+            .iter()
+            .filter(|(got, _)| *got == group)
+            .map(|(_, seq)| seq.0)
+            .collect();
+        assert_eq!(seqs, (1..=COUNT).collect::<Vec<_>>());
+    }
+    let head = &received[..2 * limits.max_unacked];
+    assert!(head.iter().any(|(group, _)| *group == GROUP));
+    assert!(head.iter().any(|(group, _)| *group == OTHER));
     assert!(b.quiet().await, "still connected and nothing extra arrives");
 }
 

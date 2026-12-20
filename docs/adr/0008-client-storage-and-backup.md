@@ -47,6 +47,8 @@
 
 ## 補充（#7，gateway 接入）
 
-- **epoch 上限的來源**：gateway 遞送時讀取 sequencer 已接受的最新 epoch，作為 `epoch_bound`。commit 的接受、寫入佇列與這次讀取在同一序列中進行，所以上限涵蓋該序號以前的所有紀錄。
+- **epoch 上限的來源**：`epoch_bound` 是群組紀錄寫到該序號時 sequencer 已接受的 epoch，也就是該序號以前（含）所有 commit 都已計入、之後的 commit 都未計入的 epoch。每個被接受的 commit 正好推進一個 epoch，gateway 只把被接受的 commit 存為交握，所以上限等於「遞送當下的 epoch」減去「佇列中排在該序號之後的交握數」，再減去已被接受但尚未寫入佇列的 commit 數。不需要改佇列 schema。
+- **為何不用遞送當下的 epoch**：虛報 epoch 的訊息若排在之後才被接受的 commit 之前，以遞送當下的 epoch 作上限，收件端在補收時會看到比本機新的上限而一直重試，累計確認因此卡住（原則 4）。
+- **剪除與上限**：交握紀錄只在所有非寄件裝置都確認後才刪除，所以對仍待收的序號，排在它之後的 commit 都還在。唯一可能缺少的是收件裝置自己送出的 commit，這只會讓上限偏高，且收件裝置自己的 epoch 已經達到該值，不會卡住。
 - **收件端判定**：一般訊息宣稱的 epoch 比本機群組新時，本機 epoch 已達上限就存為不可讀紀錄並確認；未達上限則保留待重試。上限不計入操作結果摘要，已保存的結果不因上限不同而改變。
 - **分流**：`receiveDelivery` 依信封種類把 commit 交給 `applyCommit`，一般訊息交給 `receiveMessage`。gateway 遞送的 commit 使用 `commit:v1:` 操作 ID，worker 只允許 `applyCommit` 使用這個前綴。

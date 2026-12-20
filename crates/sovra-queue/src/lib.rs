@@ -124,6 +124,12 @@ pub trait Queue {
     /// Remove a device after the caller has confirmed its deactivation.
     fn deactivate(&mut self, device: DeviceId) -> Result<(), QueueError>;
 
+    /// Sequence numbers of handshake entries after `after`, in order. The
+    /// gateway stores only sequencer-accepted commits as handshakes, each one
+    /// epoch, so these give the epoch the sequencer had reached at any
+    /// position still pending for some device.
+    fn handshakes_after(&self, group: GroupId, after: Seq) -> Result<Vec<Seq>, QueueError>;
+
     /// Look up the dedup record of a message ID without appending. A commit
     /// resend is answered from here before it reaches the sequencer again.
     fn recorded(&self, group: GroupId, id: MessageId) -> Result<Option<Recorded>, QueueError>;
