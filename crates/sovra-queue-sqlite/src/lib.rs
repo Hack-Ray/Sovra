@@ -6,7 +6,7 @@ use sovra_ports::{
     Clock,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
-use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError};
+use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError, Recorded};
 use std::{ops::RangeInclusive, path::PathBuf, time::Instant};
 
 mod cold;
@@ -167,39 +167,15 @@ impl SqliteQueue {
     }
 }
 
-impl Queue for SqliteQueue {
-    fn add_member(&mut self, group: GroupId, device: DeviceId) -> Result<(), QueueError> {
-        let tx = write(&mut self.connection)?;
-        let group = group.0.to_be_bytes();
-        let device = device.0.to_be_bytes();
-        let deactivated: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM queue_deactivated WHERE device_id = ?1)",
-                [device],
-                |row| row.get(0),
-            )
-            .map_err(io_error)?;
-        if deactivated {
-            return Err(QueueError::DeviceDeactivated);
-        }
-        let cursor = head(&tx, &group)?;
-        tx.execute(
-            "INSERT INTO queue_members (group_id, device_id, cursor)
-             VALUES (?1, ?2, ?3) ON CONFLICT (group_id, device_id) DO NOTHING",
-            params![group, device, cursor],
-        )
-        .map_err(io_error)?;
-        tx.commit().map_err(io_error)
-    }
-
-    fn remove_member(&mut self, group: GroupId, device: DeviceId) -> Result<(), QueueError> {
-        let tx = write(&mut self.connection)?;
-        let now = self.clock.advance(&tx)?;
-        remove_group_member(&tx, &group.0.to_be_bytes(), &device.0.to_be_bytes(), now)?;
-        tx.commit().map_err(io_error)
-    }
-
-    fn append(&mut self, envelope: Envelope) -> Result<AppendOutcome, AppendError> {
+impl SqliteQueue {
+    /// Append, then apply the membership change in the same transaction. A
+    /// duplicate returns before the change: it was applied with the original.
+    fn append_with(
+        &mut self,
+        envelope: Envelope,
+        add: &[DeviceId],
+        remove: &[DeviceId],
+    ) -> Result<AppendOutcome, AppendError> {
         let tx = write(&mut self.connection)?;
         let now = self.clock.advance(&tx)?;
         let group = envelope.group.0.to_be_bytes();
@@ -280,6 +256,22 @@ impl Queue for SqliteQueue {
         )
         .map_err(io_error)?;
 
+        for device in remove {
+            remove_group_member(&tx, &group, &device.0.to_be_bytes(), now)?;
+        }
+        for device in add {
+            // A deactivated device never receives again; skipping it keeps
+            // the accepted commit deliverable to everyone else.
+            tx.execute(
+                "INSERT INTO queue_members (group_id, device_id, cursor)
+                 SELECT ?1, ?2, ?3
+                 WHERE NOT EXISTS (SELECT 1 FROM queue_deactivated WHERE device_id = ?2)
+                 ON CONFLICT (group_id, device_id) DO NOTHING",
+                params![group, device.0.to_be_bytes(), seq],
+            )
+            .map_err(io_error)?;
+        }
+
         // In a group with no other members, the sender already holds the new message.
         let has_recipient: bool = tx
             .query_row(
@@ -294,6 +286,52 @@ impl Queue for SqliteQueue {
         let outcome = append_outcome(&tx, &group, seq)?;
         tx.commit().map_err(io_error)?;
         Ok(outcome)
+    }
+}
+
+impl Queue for SqliteQueue {
+    fn add_member(&mut self, group: GroupId, device: DeviceId) -> Result<(), QueueError> {
+        let tx = write(&mut self.connection)?;
+        let group = group.0.to_be_bytes();
+        let device = device.0.to_be_bytes();
+        let deactivated: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM queue_deactivated WHERE device_id = ?1)",
+                [device],
+                |row| row.get(0),
+            )
+            .map_err(io_error)?;
+        if deactivated {
+            return Err(QueueError::DeviceDeactivated);
+        }
+        let cursor = head(&tx, &group)?;
+        tx.execute(
+            "INSERT INTO queue_members (group_id, device_id, cursor)
+             VALUES (?1, ?2, ?3) ON CONFLICT (group_id, device_id) DO NOTHING",
+            params![group, device, cursor],
+        )
+        .map_err(io_error)?;
+        tx.commit().map_err(io_error)
+    }
+
+    fn remove_member(&mut self, group: GroupId, device: DeviceId) -> Result<(), QueueError> {
+        let tx = write(&mut self.connection)?;
+        let now = self.clock.advance(&tx)?;
+        remove_group_member(&tx, &group.0.to_be_bytes(), &device.0.to_be_bytes(), now)?;
+        tx.commit().map_err(io_error)
+    }
+
+    fn append(&mut self, envelope: Envelope) -> Result<AppendOutcome, AppendError> {
+        self.append_with(envelope, &[], &[])
+    }
+
+    fn append_commit(
+        &mut self,
+        envelope: Envelope,
+        add: &[DeviceId],
+        remove: &[DeviceId],
+    ) -> Result<AppendOutcome, AppendError> {
+        self.append_with(envelope, add, remove)
     }
 
     fn pending(
@@ -405,6 +443,63 @@ impl Queue for SqliteQueue {
             release_group_backlog(&tx, &group, &device, now)?;
         }
         tx.commit().map_err(io_error)
+    }
+
+    fn handshakes_after(&self, group: GroupId, after: Seq) -> Result<Vec<Seq>, QueueError> {
+        let after = i64::try_from(after.0).unwrap_or(i64::MAX);
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT seq FROM queue_handshake WHERE group_id = ?1 AND seq > ?2 ORDER BY seq",
+            )
+            .map_err(io_error)?;
+        let rows = statement
+            .query_map(params![group.0.to_be_bytes(), after], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(io_error)?;
+        rows.map(|row| {
+            let seq = row.map_err(io_error)?;
+            u64::try_from(seq)
+                .map(Seq)
+                .map_err(|_| QueueError::Unavailable)
+        })
+        .collect()
+    }
+
+    fn recorded(&self, group: GroupId, id: MessageId) -> Result<Option<Recorded>, QueueError> {
+        let row = self
+            .connection
+            .query_row(
+                "SELECT seq, sender, kind, epoch FROM queue_message_ids
+                 WHERE group_id = ?1 AND message_id = ?2",
+                params![group.0.to_be_bytes(), id.0.to_be_bytes()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, [u8; 16]>(1)?,
+                        row.get::<_, Option<bool>>(2)?,
+                        row.get::<_, Option<[u8; 8]>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(io_error)?;
+        row.map(|(seq, sender, handshake, epoch)| {
+            Ok(Recorded {
+                seq: Seq(u64::try_from(seq).map_err(|_| QueueError::Unavailable)?),
+                sender: DeviceId(u128::from_be_bytes(sender)),
+                kind: handshake.map(|handshake| {
+                    if handshake {
+                        EnvelopeKind::Handshake
+                    } else {
+                        EnvelopeKind::Application
+                    }
+                }),
+                epoch: epoch.map(|epoch| Epoch(u64::from_be_bytes(epoch))),
+            })
+        })
+        .transpose()
     }
 }
 

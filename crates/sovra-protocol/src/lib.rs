@@ -39,7 +39,8 @@ pub enum EnvelopeKind {
 }
 
 /// An encrypted unit the server relays. `ciphertext` is opaque to the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` prints only the ciphertext length (AGENTS.md invariant 2).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Envelope {
     pub id: MessageId,
     pub group: GroupId,
@@ -48,6 +49,19 @@ pub struct Envelope {
     /// Epoch the sender was in; the sequencer checks it for handshakes.
     pub epoch: Epoch,
     pub ciphertext: Vec<u8>,
+}
+
+impl std::fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Envelope")
+            .field("id", &self.id)
+            .field("group", &self.group)
+            .field("sender", &self.sender)
+            .field("kind", &self.kind)
+            .field("epoch", &self.epoch)
+            .field("ciphertext_len", &self.ciphertext.len())
+            .finish()
+    }
 }
 
 /// Idempotency key for one external side effect of a task (AGENTS.md invariant 7).
@@ -76,5 +90,20 @@ mod tests {
         };
         assert_eq!(key.pr_branch(), key.clone().pr_branch());
         assert!(key.pr_branch().starts_with("sovra/"));
+    }
+
+    #[test]
+    fn envelope_debug_omits_ciphertext() {
+        let envelope = Envelope {
+            id: MessageId(1),
+            group: GroupId(2),
+            sender: DeviceId(3),
+            kind: EnvelopeKind::Application,
+            epoch: Epoch(4),
+            ciphertext: vec![0xAB; 3],
+        };
+        let debug = format!("{envelope:?}");
+        assert!(debug.contains("ciphertext_len: 3"));
+        assert!(!debug.contains("171"));
     }
 }

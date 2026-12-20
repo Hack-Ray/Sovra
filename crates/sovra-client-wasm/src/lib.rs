@@ -212,12 +212,20 @@ impl Device {
     }
 
     pub fn decrypt(&mut self, packet: &[u8]) -> Result<Vec<u8>, JsError> {
-        self.decrypt_application(packet)
+        self.decrypt_application(packet, None)
             .map_err(ApplicationFailure::into_js_error)
     }
 
-    pub fn decrypt_received(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, JsError> {
-        match self.decrypt_application(packet) {
+    /// `epoch_bound` is the latest epoch the sequencer had accepted when the
+    /// group log covered this delivery, as the gateway reports it (ADR-0008).
+    /// A packet newer than the group stays retryable until the group reaches
+    /// the bound; after that it can never be read.
+    pub fn decrypt_received(
+        &mut self,
+        packet: &[u8],
+        epoch_bound: u64,
+    ) -> Result<Option<Vec<u8>>, JsError> {
+        match self.decrypt_application(packet, Some(epoch_bound)) {
             Ok(plaintext) => Ok(Some(plaintext)),
             Err(ApplicationFailure::Unreadable(_)) => Ok(None),
             Err(error) => Err(error.into_js_error()),
@@ -304,7 +312,11 @@ impl Device {
             .is_some_and(|commit| !commit.welcome.is_empty())
     }
 
-    fn decrypt_application(&mut self, packet: &[u8]) -> Result<Vec<u8>, ApplicationFailure> {
+    fn decrypt_application(
+        &mut self,
+        packet: &[u8],
+        epoch_bound: Option<u64>,
+    ) -> Result<Vec<u8>, ApplicationFailure> {
         if self.initial_commit_pending() {
             return Err(ApplicationFailure::Retry("initial commit is still pending"));
         }
@@ -315,6 +327,11 @@ impl Device {
         let message = protocol_message(packet, ContentType::Application)
             .map_err(ApplicationFailure::Unreadable)?;
         if message.epoch() > group.epoch() {
+            if epoch_bound.is_some_and(|bound| group.epoch().as_u64() >= bound) {
+                return Err(ApplicationFailure::Unreadable(
+                    "epoch is newer than the sequencer accepted",
+                ));
+            }
             return Err(ApplicationFailure::Retry("group needs an epoch update"));
         }
         if message.epoch() < group.epoch() {
@@ -464,7 +481,7 @@ mod tests {
     fn assert_unreadable(receiver: &mut Device, packet: &[u8]) {
         let before = receiver.snapshot().unwrap();
         assert!(matches!(
-            receiver.decrypt_application(packet),
+            receiver.decrypt_application(packet, Some(u64::MAX)),
             Err(ApplicationFailure::Unreadable(_))
         ));
         assert!(receiver.snapshot().unwrap() == before);
@@ -490,14 +507,14 @@ mod tests {
         *damaged.last_mut().unwrap() ^= 1;
         assert_unreadable(&mut alice, &damaged);
         let mut restored = Device::restore(&alice.snapshot().unwrap()).unwrap();
-        assert!(restored.decrypt_received(&original).unwrap().is_some());
+        assert!(restored.decrypt_received(&original, 0).unwrap().is_some());
     }
 
     #[test]
     fn a_reused_generation_is_unreadable() {
         let (mut alice, mut bob) = pair();
         let packet = bob.encrypt(&[1]).unwrap();
-        assert!(alice.decrypt_received(&packet).unwrap().is_some());
+        assert!(alice.decrypt_received(&packet, 0).unwrap().is_some());
         assert_unreadable(&mut alice, &packet);
     }
 
@@ -536,14 +553,14 @@ mod tests {
         let own = alice.encrypt(&[1]).unwrap();
         assert_unreadable(&mut alice, &own);
         let next = bob.encrypt(&[2]).unwrap();
-        assert!(alice.decrypt_received(&next).unwrap() == Some(vec![2]));
+        assert!(alice.decrypt_received(&next, 0).unwrap() == Some(vec![2]));
     }
 
     #[test]
     fn missing_state_storage_and_internal_failures_are_retryable() {
         let mut device = Device::new("alice").unwrap();
         assert!(matches!(
-            device.decrypt_application(&[0]),
+            device.decrypt_application(&[0], Some(u64::MAX)),
             Err(ApplicationFailure::Retry(_))
         ));
         for error in [
@@ -560,24 +577,46 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_beyond_the_sequencer_bound_is_unreadable_once_the_group_reaches_it() {
+        let (mut alice, mut bob) = pair();
+        // Both are at epoch 1. Bob moves to epoch 2 without the sequencer
+        // accepting it, then sends.
+        let unaccepted = bob.create_commit().unwrap();
+        bob.apply_commit(&unaccepted).unwrap();
+        let claim = bob.encrypt(b"from an unaccepted epoch").unwrap();
+
+        // The bound says a newer epoch exists: keep the delivery for a retry.
+        let before = alice.snapshot().unwrap();
+        assert!(matches!(
+            alice.decrypt_application(&claim, Some(2)),
+            Err(ApplicationFailure::Retry(_))
+        ));
+        // Alice is already at the bound: nothing newer was ever accepted.
+        assert_eq!(alice.decrypt_received(&claim, 1).unwrap(), None);
+        assert!(alice.snapshot().unwrap() == before);
+        let next = bob.encrypt(b"later").unwrap();
+        assert_eq!(alice.decrypt_received(&next, 1).unwrap(), None);
+    }
+
+    #[test]
     fn receive_rejects_malformed_packets_but_can_retry_after_an_epoch_update() {
         let (mut alice, mut bob) = pair();
         assert_unreadable(&mut alice, &[0]);
 
         let accepted = bob.create_commit().unwrap();
         bob.apply_commit(&accepted).unwrap();
-        assert_eq!(alice.decrypt_received(&accepted).unwrap(), None);
+        assert_eq!(alice.decrypt_received(&accepted, 1).unwrap(), None);
 
         let next = bob.encrypt(b"new epoch").unwrap();
         let before = alice.snapshot().unwrap();
         assert!(matches!(
-            alice.decrypt_application(&next),
+            alice.decrypt_application(&next, Some(2)),
             Err(ApplicationFailure::Retry(_))
         ));
         assert!(alice.snapshot().unwrap() == before);
         alice.apply_commit(&accepted).unwrap();
         assert_eq!(
-            alice.decrypt_received(&next).unwrap(),
+            alice.decrypt_received(&next, 2).unwrap(),
             Some(b"new epoch".to_vec())
         );
     }

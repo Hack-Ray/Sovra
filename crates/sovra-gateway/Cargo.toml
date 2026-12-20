@@ -1,0 +1,15 @@
+[package]
+name = "sovra-gateway"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Domain crate: no IO. The server wires adapters in (ADR-0011).
+[dependencies]
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
+getrandom = "0.2"
+sovra-ports = { path = "../sovra-ports" }
+sovra-protocol = { path = "../sovra-protocol" }
+sovra-queue = { path = "../sovra-queue" }
+sovra-sequencer = { path = "../sovra-sequencer" }

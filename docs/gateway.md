@@ -1,0 +1,114 @@
+# Gateway：收送、確認與斷線續傳
+
+Gateway 把連線綁定到一台已核准的裝置，將寄出的信封交給 sequencer 與佇列，再依各裝置游標遞送群組紀錄。決策見 [ADR-0002](adr/0002-offline-queue-until-delivered.md)、[ADR-0005](adr/0005-device-approval-and-key-verification.md)、[ADR-0008](adr/0008-client-storage-and-backup.md) 與 [ADR-0011](adr/0011-ports-adapters-and-bdd.md)。驗收情境在 `features/gateway.feature`。
+
+## 分層
+
+| 位置 | 內容 |
+| --- | --- |
+| `sovra-ports::server` | `Frame`、`Transport`／`Connection`（拆成 `Inbound` 與 `Outbound`） |
+| `sovra-gateway` | domain：挑戰驗證、收送、確認、續傳、送出緩衝規則、每秒連線上限。不做 IO |
+| `sovra-server::gateway` | 驅動程式：接受連線、計時、寫入工作。只依賴 `Transport`，不引用 WebSocket 型別 |
+| `sovra-server::gateway::websocket` | 第一個傳輸 adapter，路由 `GET /gateway` |
+| `sovra-server::gateway::directory` | 由 SQLite 裝置目錄讀取裝置狀態，由 passkey 工作階段取得帳號 |
+
+所有 domain 呼叫在同一個 `Gateway` 上依序執行。SQLite 存取在 blocking 執行緒進行。伺服器設定 WebAuthn 時才開啟 gateway，因為連線需要 passkey 工作階段。
+
+## 連線與裝置挑戰
+
+1. 伺服器先檢查每秒新連線上限（預設全域每秒 100 條）。超過時送 `refused`（`busy`）並關閉。
+2. 伺服器送出 `challenge`，內含 32 位元組的作業系統亂數。
+3. 裝置在 30 秒內回 `authenticate`，帶 passkey 工作階段 `session`、裝置 ID `device`，以及以裝置目錄登記的 Ed25519 簽章金鑰對下列位元組的簽章：
+
+   ```
+   "sovra/gateway-connect/v1" ‖ nonce（32 位元組）‖ device（16 位元組大端序）
+   ```
+
+4. 伺服器以裝置目錄最新的已提交紀錄驗證：裝置仍有效、屬於工作階段的帳號，簽章以 `verify_strict` 通過。成功時回 `ready`，同一裝置較舊的連線以 `refused`（`replaced`）關閉。
+
+挑戰只存在該條連線，驗證時即消耗。重播先前連線的簽章、逾時、簽章錯誤、未知或已撤銷的裝置、其他帳號或失效的工作階段、通過後再回一次 `authenticate`，都回相同的 `refused`（`unauthorized`），不透露裝置是否存在。挑戰、簽章與工作階段不寫入 log 或錯誤訊息。這三種型別的 `Debug` 只輸出 `<redacted>`，信封的 `Debug` 只輸出密文長度。
+
+## 收送與確認
+
+通過挑戰後，每個訊框都先讀取該裝置在中繼資料庫的最新狀態。撤銷或停用的裝置以 `refused`（`unauthorized`）關閉，送出緩衝內尚未寫出的訊框一併丟棄。撤銷到佇列清理之間，佇列仍保留該裝置的游標與待收密文，但不會交付，也無法推進游標。撤銷當下主動中斷既有連線由 #55 處理。在那之前，已撤銷裝置的連線會在下一個訊框或下一次遞送時關閉。
+
+| 訊框（裝置 → 伺服器） | 處理 |
+| --- | --- |
+| `send` | 一般訊息。寄件者必須是通過挑戰的裝置，否則以 `invalid` 關閉。sequencer 確認寄件者在名單且仍登錄後寫入佇列，回 `accepted`。同一個訊息 ID 重送時回原序號，不再寫入或遞送 |
+| `commit` | commit 信封與明文成員標頭 `add`、`remove`。先查佇列的去重紀錄：已接受的重送直接回原序號，不再交給 sequencer。其餘交給 sequencer 做 epoch compare-and-set，衝突回 `conflict`。接受後以 `Queue::append_commit` 在佇列資料庫的同一筆交易寫入 commit 並調整成員：被移除的裝置釋放該群組的待收資料，新增的裝置游標設在這個 commit 之後（已停用的裝置略過）。寫入失敗時回 `rejected`（`unavailable`），不回 `accepted`；同一則 commit 重送時直接重試寫入，不再交給 sequencer |
+| `resume` | 從游標開始遞送該群組，之後也即時遞送。每條連線需對每個群組各送一次 |
+| `ack` | 推進自己的游標，並補送下一批。只作用在通過挑戰的裝置，同帳號的其他裝置無法代為確認 |
+
+寄件者不會收到自己的信封，寄件結果以 `accepted` 確認。非群組成員的 `resume` 或 `ack` 回 `not_member`，連線保持開啟。`rejected` 表示信封未保存，原因為 `not_a_member`、`message_id_conflict`、`invalid_commit` 或 `unavailable`。
+
+## 遞送
+
+`deliver` 帶序號 `seq`、信封與 `epoch_bound`。遞送一律從佇列讀取，依序號遞增，不跳號。
+
+- **epoch 上限**：`epoch_bound` 是群組紀錄寫到該序號時 sequencer 已接受的 epoch：該序號以前（含）的 commit 都已計入，之後的都未計入。gateway 以遞送當下的 epoch，減去佇列中排在該序號之後的交握數，再減去已接受但尚未寫入佇列的 commit 數求得（`Queue::handshakes_after`），不改佇列 schema。誠實寄件者在該序號的信封不會超過它。例如 epoch 0 時的訊息排在序號 1、之後被接受的 commit 排在序號 2，序號 1 的上限是 0，序號 2 的上限是 1。理由與剪除時的行為見 ADR-0008 補充。
+- **依種類分流**：`kind` 為 `handshake` 的遞送交給 `applyCommit`，`application` 交給 `receiveMessage`（`web/src/messages/browser.ts` 的 `receiveDelivery`）。commit 的操作 ID 使用 `commit:v1:` 前綴，worker 只允許 `applyCommit` 使用這個前綴。
+- **收件判定**：一般訊息宣稱的 epoch 比本機群組新時，若本機已達 `epoch_bound`，存為不可讀紀錄後確認；未達上限則保留待重試。上限只影響重試或不可讀的判定，不計入操作結果的摘要。
+
+## 流量控制與慢速 client
+
+| 設定 | 預設 | 說明 |
+| --- | --- | --- |
+| `Limits::batch` | 64 則 | 每次補送時每個群組的上限，由 `resume`、`ack` 或新訊息觸發 |
+| `Limits::batch_bytes` | 1 MiB | 每次補送時每個群組的密文位元組上限，第一則一定送出 |
+| `Limits::max_unacked` | 256 則 | 每條連線尚未確認的遞送上限（未確認視窗），所有群組共用，達到後等 `ack` |
+| `Limits::max_unacked_bytes` | 4 MiB | 未確認視窗的密文位元組上限，所有群組共用；視窗為空時一定送出一則 |
+| `Limits::stall_secs` | 60 秒 | 視窗已滿、仍有訊息等待，且這段時間沒有任何 `ack`，視為停滯 |
+| `Settings::reply_frames` | 64 個訊框 | 送出緩衝中留給回應（`accepted`、`rejected` 等）的空間 |
+| `Settings::sweep_interval` | 1 秒 | 檢查停滯視窗的間隔 |
+| WebSocket 單則訊息 | 1 MiB | JSON 中位元組陣列約放大四倍 |
+
+每條連線的送出緩衝容量由未確認視窗導出（`outbox_capacity`）：訊框數為 `max_unacked + reply_frames`，位元組數為 `max_unacked_bytes` 加一則最大信封，再加每個訊框的固定額外量。遞送一律受這條連線的未確認視窗限制，不論續傳幾個群組，遞送本身都不會讓緩衝溢出。
+
+視窗有空位時，各群組輪流補送：每輪每個群組送一則，直到視窗滿或沒有待送訊息；每次補送都從上次先服務的群組的下一個開始。某個群組積了大量訊息時，其他群組仍會穿插送出。頻寬受限但持續確認的 client 只會等待，不會被斷線。
+
+client 停止讀取或停止確認時，視窗會填滿，新訊息留在佇列。視窗持續滿載、仍有訊息等待，且 `stall_secs` 內沒有任何 `ack`，伺服器就丟棄送出緩衝並直接關閉連線，不另送拒絕訊框。每次 `ack` 都會重設計時。client 不讀取回應、讓回應超過 `reply_frames` 時，也會因緩衝溢出被關閉。游標只在 `ack` 時推進，所以重連後 `resume` 會從游標補齊，不會漏訊息。
+
+## client 重連退避
+
+連線中斷、收到 `busy` 或 `unavailable`、HTTP 503 時，client 以指數退避加完全隨機延遲重連：
+
+```
+attempt 從 0 起算
+delay = random(0, min(60 秒, 1 秒 × 2^attempt))
+```
+
+- 連線維持 60 秒以上才把 `attempt` 歸零。
+- `replaced` 表示同一裝置已有較新的連線，不自動重連。
+- `unauthorized` 時先檢查 passkey 工作階段與裝置狀態。工作階段失效就重新登入，裝置已撤銷就停止重連。
+- `invalid` 代表 client 有錯誤。仍依同一退避重連，並回報錯誤。
+- 重連後對每個群組重新送 `resume`，並重送尚未收到 `accepted` 的信封（沿用原訊息 ID）。
+
+## 線上格式（WebSocket）
+
+每個訊框是一則 JSON 文字訊息，`type` 標示種類。ID 為標準連字號 UUID 字串，序號與 epoch 為十進位字串，位元組欄位為數字陣列。二進位訊息或無法解析的 JSON 會關閉連線：通過挑戰前回 `refused`（`unauthorized`），之後回 `refused`（`invalid`）。
+
+```json
+{"type":"authenticate","session":"<uuid>","device":"<uuid>","signature":[64 個位元組]}
+{"type":"send","envelope":{"id":"<uuid>","group":"<uuid>","sender":"<uuid>","kind":"application","epoch":"3","ciphertext":[...]}}
+{"type":"commit","envelope":{...,"kind":"handshake"},"add":["<uuid>"],"remove":[]}
+{"type":"resume","group":"<uuid>"}
+{"type":"ack","group":"<uuid>","upto":"42"}
+{"type":"challenge","nonce":[32 個位元組]}
+{"type":"ready"}
+{"type":"accepted","id":"<uuid>","seq":"42"}
+{"type":"rejected","id":"<uuid>","reason":"not_a_member"}
+{"type":"conflict","id":"<uuid>","current":"4"}
+{"type":"deliver","seq":"42","epoch_bound":"4","envelope":{...}}
+{"type":"not_member","group":"<uuid>"}
+{"type":"refused","reason":"unauthorized"}
+```
+
+## log
+
+gateway 只記固定訊息：連線超過速率、挑戰被拒、連線通過、伺服器關閉連線。不記裝置、帳號、工作階段、挑戰、簽章或信封內容（AGENTS.md 原則 2）。
+
+## 已知限制
+
+- sequencer 與佇列在不同資料庫檔，commit 的 epoch 推進與寫入佇列無法放進同一筆交易。sequencer 接受後寫入佇列失敗時（例如佇列資料庫暫時無法寫入），gateway 回 `rejected`（`unavailable`），並在記憶體保留這則 commit（上限 1,024 則）。寄件者以同一訊息 ID 重送時會重試寫入，不再交給 sequencer。若伺服器在重送前重啟、這筆保留被淘汰，或寄件者不再重送，該 epoch 就沒有 commit 紀錄：群組其他成員收不到這個 commit，之後在新 epoch 的訊息也無法解密，重送只會得到 `conflict`，需要改用重新加入流程。寫入佇列持續失敗時，群組也會停在同樣的狀態。
+- Welcome 的遞送與群組建立還沒有線上訊框。
+- 裝置狀態每次都重播該角色的簽章紀錄。角色裝置數多時要改成快取或只查撤銷狀態。

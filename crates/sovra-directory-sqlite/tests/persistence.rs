@@ -360,3 +360,41 @@ fn invalid_account_cannot_consume_and_invalid_stored_evidence_is_rejected() {
         .unwrap();
     assert_eq!(store.device_log(db.persona), Err(DirectoryError));
 }
+
+#[test]
+fn active_device_reports_owner_and_key_until_revocation() {
+    let db = TestDb::new();
+    let mut store = db.open();
+    assert_eq!(
+        store.active_device(device(ROOT).id),
+        Ok(Some((OWNER, device(ROOT))))
+    );
+    assert_eq!(store.active_device(device(42).id), Ok(None));
+
+    let position = store.next_log_position(OWNER, db.persona).unwrap();
+    store
+        .enroll_device(OWNER, db.persona, enrollment(db.persona, position, 2))
+        .unwrap();
+    // A second connection sees the committed enrollment.
+    assert_eq!(
+        db.open().active_device(device(2).id),
+        Ok(Some((OWNER, device(2))))
+    );
+
+    let position = store.next_log_position(OWNER, db.persona).unwrap();
+    let mut revocation = Revocation {
+        device: device(2).id,
+        revoker: device(ROOT).id,
+        signature: [0; 64],
+        log_seq: position.seq,
+    };
+    revocation.signature = key(ROOT)
+        .sign(&revocation.signing_message_v2(db.persona, position.previous_hash))
+        .to_bytes();
+    store.revoke_device(OWNER, db.persona, revocation).unwrap();
+    assert_eq!(db.open().active_device(device(2).id), Ok(None));
+    assert_eq!(
+        db.open().active_device(device(ROOT).id),
+        Ok(Some((OWNER, device(ROOT))))
+    );
+}

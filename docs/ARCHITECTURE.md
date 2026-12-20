@@ -18,7 +18,7 @@
 | 元件 | 位置 | 職責 |
 | --- | --- | --- |
 | Web client（PWA） | 使用者瀏覽器 | MLS 加解密（OpenMLS → WASM）、IndexedDB 存完整紀錄、瀏覽器端小模型、service worker 處理推播 |
-| gateway | 伺服器 | WebSocket 連線、驗證、把信封交給 router；無狀態，可水平擴充 |
+| gateway | 伺服器 | WebSocket 連線、驗證、把信封交給 router；無狀態，可水平擴充（協定見 [gateway](gateway.md)） |
 | router | 伺服器 | 依裝置找到所在 gateway；單機時是行程內呼叫，擴充後用 Redis／一致性雜湊 + NATS |
 | sequencer | 伺服器 | 每個群組的 epoch compare-and-set，每 epoch 只接受一個 commit |
 | queue | 伺服器 | 依群組順序保存密文，每台裝置一個游標；commit 與一般訊息分開保存 |

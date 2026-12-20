@@ -4,7 +4,7 @@ mod evidence;
 
 use std::collections::BTreeSet;
 
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 pub use sovra_directory::DirectoryError;
 use sovra_directory::{
     AccountId, Device, DeviceEvent, Directory, Enrollment, FallbackRotation, KeyPackage, LeafError,
@@ -93,6 +93,32 @@ impl SqliteDirectory {
         let mut directory = Directory::default();
         load_persona(&tx, &mut directory, persona)?;
         directory.next_log_position(account, persona)
+    }
+
+    /// The device's signing key and owning account from the latest committed
+    /// records, after replaying the persona's signed log. `None` for an
+    /// unknown or revoked device.
+    pub fn active_device(
+        &self,
+        device: DeviceId,
+    ) -> Result<Option<(AccountId, Device)>, DirectoryError> {
+        let tx = sql(self.connection.unchecked_transaction())?;
+        let persona = sql(tx
+            .query_row(
+                "SELECT persona_id FROM directory_device_ids WHERE device_id = ?1",
+                [device.0.to_be_bytes()],
+                |row| row.get::<_, [u8; 16]>(0),
+            )
+            .optional())?;
+        let Some(persona) = persona.map(|id| PersonaId(u128::from_be_bytes(id))) else {
+            return Ok(None);
+        };
+        let mut directory = Directory::default();
+        load_persona(&tx, &mut directory, persona)?;
+        Ok(directory
+            .device(persona, device)
+            .zip(directory.owner(persona))
+            .map(|(device, account)| (account, device)))
     }
 
     pub fn device_log(&self, persona: PersonaId) -> Result<Vec<DeviceEvent>, DirectoryError> {

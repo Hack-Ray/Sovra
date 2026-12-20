@@ -120,6 +120,28 @@ pub fn router(config: Config, metadata: &Path) -> Result<Router, &'static str> {
     Auth::open(config, metadata).map(routes)
 }
 
+/// The routes plus a handle that resolves session tokens for the gateway.
+pub fn router_with_sessions(
+    config: Config,
+    metadata: &Path,
+) -> Result<(Router, Sessions), &'static str> {
+    let auth = Auth::open(config, metadata)?;
+    let sessions = Sessions(auth.service.clone());
+    Ok((routes(auth), sessions))
+}
+
+/// Read-only view of live passkey sessions.
+#[derive(Clone)]
+pub struct Sessions(Arc<Mutex<Service>>);
+
+impl Sessions {
+    /// The account behind an unexpired session token.
+    pub fn account(&self, token: Uuid) -> Option<[u8; 16]> {
+        let service = self.0.lock().ok()?;
+        service.authenticate(token).ok()
+    }
+}
+
 impl Auth {
     fn open(config: Config, metadata: &Path) -> Result<Self, &'static str> {
         let error = "open passkey metadata storage";

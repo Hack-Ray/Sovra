@@ -82,6 +82,9 @@ pub trait Sequencer {
         group: GroupId,
         sender: DeviceId,
     ) -> Result<Vec<DeviceId>, CommitError>;
+
+    /// The latest epoch this sequencer has accepted for the group.
+    fn epoch(&mut self, group: GroupId) -> Result<Epoch, CommitError>;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -262,6 +265,13 @@ impl Sequencer for InMemorySequencer {
         }
         recipients.retain(|device| self.registry.contains_key(device));
         Ok(recipients)
+    }
+
+    fn epoch(&mut self, group: GroupId) -> Result<Epoch, CommitError> {
+        self.groups
+            .get(&group)
+            .map(|(epoch, _)| *epoch)
+            .ok_or(CommitError::UnknownGroup)
     }
 }
 

@@ -48,6 +48,10 @@ passkey 驗證使用 OpenSSL。建置需要 OpenSSL 開發套件與 `pkg-config`
 
 以 `curl -i http://127.0.0.1:8080/healthz` 檢查服務是否回傳 HTTP 200。Unix 開發伺服器會在佇列資料庫旁建立 `queue.sqlite3.cold` 存放超量密文。重啟需要保留兩者。佇列資料庫與冷儲存目錄都不納入備份。其他平台會保留超量密文在原佇列，等待冷儲存 adapter。
 
+### gateway
+
+設定 passkey 路由時一併開啟 `GET /gateway`（WebSocket）。連線、挑戰、訊框格式與 client 重連退避規格見 [docs/gateway.md](docs/gateway.md)。
+
 ### 使用 R2 冷儲存
 
 安裝支援 TLS 的 curl 8.3 或更新版本，並用服務的祕密管理機制一起提供以下變數。

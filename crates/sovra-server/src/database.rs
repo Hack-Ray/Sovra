@@ -16,6 +16,7 @@ use crate::r2::R2Config;
 use crate::cold_storage::LocalColdStorage;
 
 const DEFAULT_APPLICATION_QUEUE_QUOTA: u32 = 1_000;
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct Databases {
     metadata_path: PathBuf,
@@ -23,6 +24,8 @@ pub struct Databases {
     _sequencer: SqliteSequencer,
     queue_revocations: Connection,
     queue: SqliteQueue,
+    queue_path: PathBuf,
+    r2: Option<R2Config>,
 }
 
 impl Databases {
@@ -94,34 +97,7 @@ impl Databases {
             ],
             Some(&binding),
         )?;
-        let queue = if let Some(config) = r2 {
-            let namespace = queue.query_row(
-                "SELECT namespace FROM queue_cold_binding WHERE singleton = 1",
-                [],
-                |row| row.get::<_, [u8; 16]>(0),
-            )?;
-            let storage = config.bind(namespace);
-            SqliteQueue::with_external_cold_storage(
-                queue,
-                DEFAULT_APPLICATION_QUEUE_QUOTA,
-                storage,
-            )?
-        } else {
-            #[cfg(unix)]
-            {
-                let needs_storage: bool = queue.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM queue_cold WHERE state != 'pending')",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let storage = LocalColdStorage::beside_queue(&queue_path, needs_storage)?;
-                SqliteQueue::with_cold_storage(queue, DEFAULT_APPLICATION_QUEUE_QUOTA, storage)?
-            }
-            #[cfg(not(unix))]
-            {
-                SqliteQueue::from_connection(queue, DEFAULT_APPLICATION_QUEUE_QUOTA)?
-            }
-        };
+        let queue = open_queue(queue, &queue_path, r2.clone())?;
 
         Ok(Self {
             _directory: registry::open_directory(Connection::open(&metadata_path)?)
@@ -131,8 +107,62 @@ impl Databases {
             _sequencer: SqliteSequencer::new(metadata, MembershipLimits::default())
                 .map_err(|_| io::Error::other("initialize sequencer"))?,
             queue,
+            queue_path,
+            r2,
         })
     }
+
+    /// Separate connections for the gateway, so queue maintenance and cold
+    /// uploads do not hold up deliveries.
+    pub fn gateway_backend(
+        &self,
+    ) -> Result<(SqliteQueue, SqliteSequencer, SqliteDirectory), Box<dyn std::error::Error>> {
+        let queue = Connection::open(&self.queue_path)?;
+        queue.busy_timeout(BUSY_TIMEOUT)?;
+        let metadata = Connection::open(&self.metadata_path)?;
+        metadata.busy_timeout(BUSY_TIMEOUT)?;
+        let directory = Connection::open(&self.metadata_path)?;
+        directory.busy_timeout(BUSY_TIMEOUT)?;
+        Ok((
+            open_queue(queue, &self.queue_path, self.r2.clone())?,
+            SqliteSequencer::new(metadata, MembershipLimits::default())
+                .map_err(|_| io::Error::other("initialize sequencer"))?,
+            registry::open_directory(directory)
+                .map_err(|_| io::Error::other("initialize device directory"))?,
+        ))
+    }
+}
+
+fn open_queue(
+    queue: Connection,
+    queue_path: &Path,
+    r2: Option<R2Config>,
+) -> Result<SqliteQueue, Box<dyn std::error::Error>> {
+    Ok(if let Some(config) = r2 {
+        let namespace = queue.query_row(
+            "SELECT namespace FROM queue_cold_binding WHERE singleton = 1",
+            [],
+            |row| row.get::<_, [u8; 16]>(0),
+        )?;
+        let storage = config.bind(namespace);
+        SqliteQueue::with_external_cold_storage(queue, DEFAULT_APPLICATION_QUEUE_QUOTA, storage)?
+    } else {
+        #[cfg(unix)]
+        {
+            let needs_storage: bool = queue.query_row(
+                "SELECT EXISTS(SELECT 1 FROM queue_cold WHERE state != 'pending')",
+                [],
+                |row| row.get(0),
+            )?;
+            let storage = LocalColdStorage::beside_queue(queue_path, needs_storage)?;
+            SqliteQueue::with_cold_storage(queue, DEFAULT_APPLICATION_QUEUE_QUOTA, storage)?
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = queue_path;
+            SqliteQueue::from_connection(queue, DEFAULT_APPLICATION_QUEUE_QUOTA)?
+        }
+    })
 }
 
 fn prepare_file(path: &Path) -> io::Result<PathBuf> {

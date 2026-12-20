@@ -1,42 +1,140 @@
 //! Server-side ports.
 
-use sovra_protocol::{DeviceId, Envelope, GroupId, Seq, TaskId};
+use sovra_protocol::{DeviceId, Envelope, Epoch, GroupId, MessageId, Seq, TaskId};
 
 /// Something went wrong in an adapter. Adapters must not put ciphertext or
 /// plaintext in the message (AGENTS.md invariant 2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortError(pub String);
 
+/// Server-issued, single-use connection challenge. Its bytes never appear in
+/// `Debug` output, logs or errors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ChallengeNonce(pub [u8; 32]);
+
+/// A device's Ed25519 signature over a connection challenge. Redacted in `Debug`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct DeviceSignature(pub [u8; 64]);
+
+/// Bearer token of a passkey session. Redacted in `Debug`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SessionToken(pub [u8; 16]);
+
+macro_rules! redacted_debug {
+    ($($name:ident),*) => {$(
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($name), "(<redacted>)"))
+            }
+        }
+    )*};
+}
+redacted_debug!(ChallengeNonce, DeviceSignature, SessionToken);
+
+/// Why the server closes a connection. Every authentication failure maps to
+/// `Unauthorized`, so a refusal never tells whether a device exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Failed or missing device challenge, passkey session or device status.
+    Unauthorized,
+    /// Too many new connections; reconnect with backoff.
+    Busy,
+    /// A frame the protocol does not allow in this state.
+    Invalid,
+    /// A newer connection of the same device replaced this one.
+    Replaced,
+    /// Metadata or queue storage failed; reconnect with backoff.
+    Unavailable,
+}
+
+/// Why a sent envelope was not accepted. The connection stays open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendRejection {
+    NotAMember,
+    /// The message ID was used with a different sender, kind or epoch.
+    MessageIdConflict,
+    /// The commit's membership change was refused by the sequencer.
+    InvalidCommit,
+    Unavailable,
+}
+
 /// Frames exchanged with a connected device, independent of the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
-    /// Device -> server: send an envelope.
-    Send(Envelope),
-    /// Device -> server: everything up to `upto` in a group is received.
-    Ack {
-        group: sovra_protocol::GroupId,
-        upto: Seq,
+    /// Device -> server: answer the connection challenge. The passkey session
+    /// proves the account; the signature proves the device.
+    Authenticate {
+        session: SessionToken,
+        device: DeviceId,
+        signature: DeviceSignature,
     },
+    /// Device -> server: send an application envelope.
+    Send(Envelope),
+    /// Device -> server: send a commit with its plaintext membership header.
+    Commit {
+        envelope: Envelope,
+        add: Vec<DeviceId>,
+        remove: Vec<DeviceId>,
+    },
+    /// Device -> server: deliver this group's backlog from the cursor, then live.
+    Resume { group: GroupId },
+    /// Device -> server: everything up to `upto` in a group is received.
+    Ack { group: GroupId, upto: Seq },
+    /// Server -> device: sign this challenge with the device key.
+    Challenge(ChallengeNonce),
+    /// Server -> device: the connection is bound to the device.
+    Ready,
+    /// Server -> device: the envelope is stored at `seq` (also for a resend).
+    Accepted { id: MessageId, seq: Seq },
+    /// Server -> device: the envelope was not stored.
+    Rejected {
+        id: MessageId,
+        reason: SendRejection,
+    },
+    /// Server -> device: a commit lost the epoch race; resync and retry.
+    Conflict { id: MessageId, current: Epoch },
     /// Server -> device: deliver an envelope at its log position.
-    Deliver { seq: Seq, envelope: Envelope },
-    /// Server -> device: a commit was rejected; resync and retry.
-    Conflict { current: sovra_protocol::Epoch },
+    /// `epoch_bound` is the epoch the sequencer had accepted when the group
+    /// log reached `seq`: the epoch after every commit at or before `seq`,
+    /// none after it. No honest envelope at `seq` claims a newer epoch.
+    Deliver {
+        seq: Seq,
+        epoch_bound: Epoch,
+        envelope: Envelope,
+    },
+    /// Server -> device: the device is not a member of this group's queue.
+    NotMember { group: GroupId },
+    /// Server -> device: the connection is closing.
+    Refused(Refusal),
 }
 
-/// One live connection, whatever the transport.
-pub trait Connection: Send {
-    fn device(&self) -> DeviceId;
+/// One live connection, whatever the transport. It is split so that a slow
+/// writer never stops the reader.
+pub trait Connection: Send + 'static {
+    type Inbound: Inbound;
+    type Outbound: Outbound;
+    fn split(self) -> (Self::Inbound, Self::Outbound);
+}
+
+pub trait Inbound: Send + 'static {
+    /// The next frame, or `None` after the peer closed. A frame the wire
+    /// cannot decode is an error.
     fn recv(
         &mut self,
     ) -> impl std::future::Future<Output = Result<Option<Frame>, PortError>> + Send;
+}
+
+pub trait Outbound: Send + 'static {
     fn send(
         &mut self,
         frame: Frame,
     ) -> impl std::future::Future<Output = Result<(), PortError>> + Send;
+    fn close(self) -> impl std::future::Future<Output = ()> + Send;
 }
 
-/// Accepts authenticated connections. Adapters: WebSocket (phase 1),
-/// WebTransport over HTTP/3 (later, with WebSocket fallback).
+/// Accepts connections. Authentication happens over the connection.
+/// Adapters: WebSocket (phase 1), WebTransport over HTTP/3 (later, with
+/// WebSocket fallback).
 pub trait Transport: Send + Sync {
     type Conn: Connection;
     fn accept(&self) -> impl std::future::Future<Output = Result<Self::Conn, PortError>> + Send;
@@ -102,4 +200,26 @@ pub enum VideoLayer {
 pub trait MediaRelay {
     type Subscription;
     fn subscribe(&self, publisher: u8, video: Option<VideoLayer>) -> Self::Subscription;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_are_redacted_in_debug() {
+        let frame = Frame::Authenticate {
+            session: SessionToken([0x5A; 16]),
+            device: DeviceId(7),
+            signature: DeviceSignature([0xC3; 64]),
+        };
+        let debug = format!(
+            "{frame:?} {:?}",
+            Frame::Challenge(ChallengeNonce([0x7E; 32]))
+        );
+        for byte in ["90", "195", "126", "5a", "c3", "7e"] {
+            assert!(!debug.contains(byte), "{byte} leaked");
+        }
+        assert!(debug.contains("<redacted>"));
+    }
 }

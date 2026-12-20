@@ -263,6 +263,12 @@ impl Directory {
             .ok_or(DirectoryError)
     }
 
+    /// The owning account, for callers that authorize with a verified session.
+    /// Never expose it in a response or log.
+    pub fn owner(&self, persona: PersonaId) -> Option<AccountId> {
+        self.personas.get(&persona).map(|record| record.owner)
+    }
+
     pub fn device(&self, persona: PersonaId, device: DeviceId) -> Option<Device> {
         self.personas.get(&persona)?.log.active(device)
     }

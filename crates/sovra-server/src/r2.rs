@@ -17,6 +17,7 @@ const VARIABLES: [&str; 5] = [
     "SOVRA_R2_OBJECT_KEY",
 ];
 
+#[derive(Clone)]
 pub struct R2Config {
     endpoint: String,
     bucket: String,
