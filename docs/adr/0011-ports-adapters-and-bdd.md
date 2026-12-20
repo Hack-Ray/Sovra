@@ -39,3 +39,9 @@ binaries         sovra-server、sovra-bridge（composition root，唯一組裝 a
 ## 後果
 - 新增傳輸、推播或 agent 時只寫 adapter，不改 domain。
 - 多一層間接；以「只在擴充點建 port」控制複雜度。
+
+## 補充（#7，gateway）
+
+- `Connection` 拆成 `Inbound` 與 `Outbound`，讓慢速的寫入不會擋住讀取。認證在連線內以訊框完成，`Transport::accept` 不再帶裝置。
+- `sovra-gateway` 是 domain crate，依賴 `sovra-protocol`、`sovra-ports`，以及只含 trait 與型別的 `sovra-queue`、`sovra-sequencer`。裝置狀態與 passkey 工作階段以 gateway 自己的 trait（`Devices`、`Accounts`）表示，因為情境需要替身。簽章驗證依 ADR-0005 直接使用 `ed25519-dalek`。
+- 非同步驅動程式在 `sovra-server`，只依賴 `Transport`。WebSocket 是第一個 adapter。

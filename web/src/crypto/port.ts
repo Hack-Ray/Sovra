@@ -14,7 +14,8 @@ export interface CryptoPort {
   join(id: string, welcome: Uint8Array): Promise<void>;
   encrypt(id: string, plaintext: Uint8Array): Promise<Uint8Array>;
   decrypt(id: string, ciphertext: Uint8Array): Promise<Uint8Array>;
-  decryptReceived(id: string, ciphertext: Uint8Array): Promise<void>;
+  /** `epochBound` is the gateway's sequencer epoch for this delivery (ADR-0008). */
+  decryptReceived(id: string, ciphertext: Uint8Array, epochBound: bigint): Promise<void>;
   createCommit(id: string): Promise<Uint8Array>;
   applyCommit(id: string, accepted: Uint8Array): Promise<Uint8Array>;
   recover(id: string): Promise<CryptoResult | null>;
@@ -28,7 +29,7 @@ export interface CryptoPort {
 
 export type CryptoOperation =
   | { name: "keyPackage" | "createCommit" }
-  | { name: "decryptReceived"; bytes: Uint8Array }
+  | { name: "decryptReceived"; bytes: Uint8Array; epochBound: bigint }
   | { name: "createGroup" | "join" | "encrypt" | "decrypt" | "applyCommit"; bytes: Uint8Array };
 
 export type CryptoRequestOperation =
@@ -119,8 +120,12 @@ export function openCryptoPort(profile: string): CryptoPort {
     join: async (id, bytes) => { await execute(id, { name: "join", bytes }); },
     encrypt: (id, bytes) => execute(id, { name: "encrypt", bytes }),
     decrypt: (id, bytes) => execute(id, { name: "decrypt", bytes }),
-    async decryptReceived(operationId, bytes) {
-      const result = await request({ name: "execute", operationId, command: { name: "decryptReceived", bytes } });
+    async decryptReceived(operationId, bytes, epochBound) {
+      if (typeof epochBound !== "bigint" || epochBound < 0n || epochBound > 0xffff_ffff_ffff_ffffn) {
+        throw new TypeError("Invalid epoch bound");
+      }
+      const command = { name: "decryptReceived" as const, bytes, epochBound };
+      const result = await request({ name: "execute", operationId, command });
       if (result !== null) throw new Error("Unexpected crypto reply");
     },
     createCommit: (id) => execute(id, { name: "createCommit" }),

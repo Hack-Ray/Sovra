@@ -1,4 +1,4 @@
-import { receiveOperationPrefix, receiveOperationV2Prefix, validOperationId } from "./operation-id";
+import { commitOperationPrefix, receiveOperationPrefix, receiveOperationV2Prefix, validOperationId } from "./operation-id";
 import type { CryptoOperation, CryptoReply, CryptoRequest } from "./port";
 import { encodeReceivedDecryption } from "./receive-result";
 import { EncryptedSnapshotStore } from "./storage";
@@ -9,7 +9,7 @@ interface MlsDevice {
   join(bytes: Uint8Array): void;
   encrypt(bytes: Uint8Array): Uint8Array;
   decrypt(bytes: Uint8Array): Uint8Array;
-  decrypt_received(bytes: Uint8Array): Uint8Array | undefined;
+  decrypt_received(bytes: Uint8Array, epochBound: bigint): Uint8Array | undefined;
   create_commit(): Uint8Array;
   apply_commit(bytes: Uint8Array): Uint8Array;
   pending_commit(): Uint8Array;
@@ -183,7 +183,8 @@ function start(profile: string) {
         if (operation.name === "execute") {
           const name = operation.command.name;
           if (operation.operationId.startsWith(receiveOperationV2Prefix) !== (name === "decryptReceived") ||
-              (operation.operationId.startsWith(receiveOperationPrefix) && name !== "decrypt")) {
+              (operation.operationId.startsWith(receiveOperationPrefix) && name !== "decrypt") ||
+              (operation.operationId.startsWith(commitOperationPrefix) && name !== "applyCommit")) {
             return { id, ok: false };
           }
         }
@@ -223,7 +224,9 @@ function start(profile: string) {
         const current = await getDevice(store, command.name !== "decryptReceived");
         if (!current) return { id, ok: false };
         if (command.name === "decryptReceived") {
-          const plaintext = current.decrypt_received(command.bytes);
+          // The bound only decides retry versus unreadable, so it is not part
+          // of the stored digest: a saved result is already final.
+          const plaintext = current.decrypt_received(command.bytes, command.epochBound);
           const result = { id: operationId, receipt: { operation: command.name, digest, bytes: encodeReceivedDecryption(plaintext) } };
           if (plaintext === undefined) {
             discardDevice();

@@ -292,13 +292,13 @@ test("同一訊息 ID 的衝突另存並顯示提示，後續遞送仍能確認"
         await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
       const store = openMessageStore(profile);
       const delivery = (seq: bigint, packet: number[], id: string) => ({
-        seq, ciphertext: Uint8Array.from(packet), id, groupId, senderId: "device-receive-conflicts",
+        seq, ciphertext: Uint8Array.from(packet), id, groupId, senderId: "device-receive-conflicts", epochBound: 1n,
       });
       const conflict = delivery(2n, duplicate, "same");
       const next = delivery(3n, following, "next");
       const first = await receiveMessage(port, store, delivery(1n, original, "same"));
       const conflictOperationId = await receiveOperationId(conflict);
-      await port.decryptReceived(conflictOperationId, conflict.ciphertext);
+      await port.decryptReceived(conflictOperationId, conflict.ciphertext, conflict.epochBound);
       const { id, groupId: conflictGroup, senderId } = conflict;
       let originalFlowRejected = false;
       try {
@@ -376,7 +376,7 @@ test("衝突紀錄寫入遇到配額不足時不確認，恢復空間後可重�
       const id = "same";
       const senderId = "device-conflict-quota";
       const delivery = {
-        id, groupId, senderId, seq: 2n, ciphertext: Uint8Array.from(packet),
+        id, groupId, senderId, seq: 2n, ciphertext: Uint8Array.from(packet), epochBound: 1n,
       };
       await store.put([{ id, groupId, senderId, threadId: null, time: 1, text: "先前儲存的訊息" }]);
       const operationId = await receiveOperationId(delivery);
@@ -472,6 +472,7 @@ test("格式不符和永久無法解密的遞送先加密留存，再確認並�
       const store = openMessageStore(profile);
       const frames = packets.map((bytes, index): Required<MessageDelivery> => ({
         groupId, id: String(index + 1), seq: BigInt(index + 1), senderId: "peer", ciphertext: Uint8Array.from(bytes),
+        epochBound: 2n,
       }));
       const last = frames[frames.length - 1];
       const extraMetadata = { ...last, threadId: "outer-thread", time: 999 };
@@ -550,7 +551,10 @@ test("較新的 MLS epoch 未同步時不得確認，同步後可收取原遞送
         await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
       const store = openMessageStore("epoch-retry");
       const groupId = "epoch-retry-group";
-      const frame = { groupId, id: "epoch-message", seq: 1n, senderId: "peer", ciphertext: Uint8Array.from(packet) };
+      // The sequencer accepted Bob's commit, so the bound is ahead of Alice.
+      const frame = {
+        groupId, id: "epoch-message", seq: 1n, senderId: "peer", ciphertext: Uint8Array.from(packet), epochBound: 2n,
+      };
       const operationId = await receiveOperationId(frame);
       const rejected = await receiveMessage(port, store, frame).then(() => false, () => true);
       const before = {
@@ -582,7 +586,7 @@ test("無法讀取的遞送儲存遇到配額不足時保留未確認結果", as
         await import(`/assets/${entry}`) as typeof import("../../src/messages/browser");
       const store = openMessageStore("unreadable-quota");
       const groupId = "unreadable-quota-group";
-      const frame = { groupId, id: "quota", seq: 1n, senderId: "peer", ciphertext: Uint8Array.of(0) };
+      const frame = { groupId, id: "quota", seq: 1n, senderId: "peer", ciphertext: Uint8Array.of(0), epochBound: 1n };
       const operationId = await receiveOperationId(frame);
       let notices = 0;
       messageStorageEvents.addEventListener("unreadable", () => { notices += 1; });
