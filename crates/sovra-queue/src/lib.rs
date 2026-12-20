@@ -97,6 +97,18 @@ pub trait Queue {
     /// Append to the group log and return the sequence and overflow recipients.
     fn append(&mut self, envelope: Envelope) -> Result<AppendOutcome, AppendError>;
 
+    /// Append an accepted commit and apply its membership change in one
+    /// transaction: removed devices release their backlog in this group and
+    /// added devices start after the commit. A resend returns `Duplicate`
+    /// without applying the change twice. Added devices that were
+    /// deactivated are skipped.
+    fn append_commit(
+        &mut self,
+        envelope: Envelope,
+        add: &[DeviceId],
+        remove: &[DeviceId],
+    ) -> Result<AppendOutcome, AppendError>;
+
     /// Envelopes after the device's cursor, in order, up to `limit`.
     fn pending(
         &self,

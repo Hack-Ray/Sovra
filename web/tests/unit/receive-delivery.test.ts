@@ -83,6 +83,17 @@ describe("receiveDelivery", () => {
     expect(calls.some(({ name }) => name === "applyCommit")).toBe(false);
   });
 
+  it("keeps the epoch bound out of stored unreadable records", async () => {
+    const { port } = fakePort(new Uint8Array([0xff]));
+    const store = new MemoryMessageStore("receiver");
+    expect(await receiveDelivery(port, store, delivery("application", "bad", 9n))).toBe("unreadable");
+    const records = await store.unreadable("group-1");
+    expect(records).toHaveLength(1);
+    expect(Object.keys(records[0]).sort()).toEqual(["bytes", "groupId", "operationId", "reason"]);
+    expect(JSON.stringify(records[0], (_, value) => typeof value === "bigint" ? `${value}n` : value))
+      .not.toContain("9n");
+  });
+
   it("rejects unknown kinds before touching the crypto port", async () => {
     const { port, calls } = fakePort(text);
     const store = new MemoryMessageStore("receiver");

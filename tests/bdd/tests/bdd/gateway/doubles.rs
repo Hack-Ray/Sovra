@@ -20,6 +20,8 @@ pub struct MemoryQueue {
     cursors: HashMap<(GroupId, DeviceId), Seq>,
     deactivated: HashSet<DeviceId>,
     ids: HashMap<(GroupId, MessageId), Recorded>,
+    /// Fail the next commit store, as a storage error would.
+    pub fail_next_commit: bool,
 }
 
 impl MemoryQueue {
@@ -32,6 +34,10 @@ impl MemoryQueue {
 
     pub fn cursor(&self, group: GroupId, device: DeviceId) -> Option<Seq> {
         self.cursors.get(&(group, device)).copied()
+    }
+
+    pub fn is_member(&self, group: GroupId, device: DeviceId) -> bool {
+        self.cursors.contains_key(&(group, device))
     }
 
     pub fn len(&self, group: GroupId) -> usize {
@@ -91,6 +97,29 @@ impl Queue for MemoryQueue {
             seq,
             cold_recipients: vec![],
         })
+    }
+
+    fn append_commit(
+        &mut self,
+        envelope: Envelope,
+        add: &[DeviceId],
+        remove: &[DeviceId],
+    ) -> Result<AppendOutcome, AppendError> {
+        if std::mem::take(&mut self.fail_next_commit) {
+            return Err(AppendError::Storage(QueueError::Unavailable));
+        }
+        let group = envelope.group;
+        // One transaction: nothing below can fail after the append.
+        let outcome = self.append(envelope)?;
+        for device in remove {
+            self.cursors.remove(&(group, *device));
+        }
+        for device in add {
+            if !self.deactivated.contains(device) {
+                self.cursors.entry((group, *device)).or_insert(outcome.seq);
+            }
+        }
+        Ok(outcome)
     }
 
     fn pending(
@@ -214,6 +243,18 @@ impl TestOutbox {
 
     pub fn stop_reading(&self) {
         self.0.lock().unwrap().reading = false;
+    }
+
+    /// Read one frame waiting in the send buffer.
+    pub fn read_one(&self) -> Option<Frame> {
+        let mut log = self.0.lock().unwrap();
+        let frame = log.queued.pop_front()?;
+        log.read.push(frame.clone());
+        Some(frame)
+    }
+
+    pub fn queued(&self) -> usize {
+        self.0.lock().unwrap().queued.len()
     }
 
     pub fn frames(&self) -> Vec<Frame> {

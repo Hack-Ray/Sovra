@@ -2,7 +2,7 @@
 //! `sovra_gateway` core with in-memory adapters and a fake clock; the log
 //! scenario runs the server driver over an in-memory transport.
 
-mod doubles;
+pub(crate) mod doubles;
 
 use std::{
     collections::HashMap,
@@ -21,7 +21,7 @@ use sovra_ports::server::{ChallengeNonce, DeviceSignature, Frame, Refusal, Sessi
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use sovra_queue::Queue;
 use sovra_sequencer::{InMemorySequencer, Leaf, LeafKind, MembershipLimits, Sequencer};
-use sovra_server::gateway::{wire, Driver, Settings};
+use sovra_server::gateway::{outbox_capacity, wire, Driver, Settings};
 
 type Core = Gateway<MemoryQueue, InMemorySequencer, FakeDevices, FakeAccounts, TestOutbox>;
 
@@ -73,7 +73,6 @@ struct Setup {
 pub struct GatewayWorld {
     setup: Setup,
     limits: Limits,
-    outbox_frames: usize,
     core: Option<Core>,
     clock: u64,
     keys: HashMap<String, SigningKey>,
@@ -99,7 +98,6 @@ impl GatewayWorld {
         Self {
             setup: Setup::default(),
             limits: Limits::default(),
-            outbox_frames: 256,
             core: None,
             clock: 1_000,
             keys: HashMap::new(),
@@ -172,7 +170,7 @@ impl GatewayWorld {
         let Frame::Challenge(nonce) = challenge.frame() else {
             unreachable!()
         };
-        let outbox = TestOutbox::new(self.outbox_frames);
+        let outbox = TestOutbox::new(outbox_capacity(self.limits, Settings::default()).0);
         outbox.record(challenge.frame());
         (challenge, nonce, outbox)
     }
@@ -328,9 +326,10 @@ fn define_group(world: &mut GatewayWorld, group: String, members: String) {
     world.setup.group = Some((group, quoted(&members)));
 }
 
-#[given(regex = r"^每條連線的送出緩衝上限是 (\d+) 個訊框$")]
-fn outbox_limit(world: &mut GatewayWorld, frames: usize) {
-    world.outbox_frames = frames;
+#[given(regex = r"^每條連線的未確認上限是 (\d+) 則$")]
+fn unacked_limit(world: &mut GatewayWorld, deliveries: usize) {
+    assert!(world.core.is_none(), "set limits before connecting");
+    world.limits.max_unacked = deliveries;
 }
 
 #[given(regex = r"^每批遞送上限是 (\d+) 則$")]
@@ -687,7 +686,13 @@ fn burst_result(world: &mut GatewayWorld, admitted: usize, refused: usize) {
 
 #[when(regex = r"^時間經過 (\d+) 秒$")]
 fn advance(world: &mut GatewayWorld, seconds: u64) {
+    // The driver sweeps once per second; one sweep before and one after
+    // the interval covers the stall timer.
+    let before = world.clock;
+    world.core().sweep(before);
     world.clock += seconds;
+    let now = world.clock;
+    world.core().sweep(now);
 }
 
 #[then("新開的連線可以取得挑戰")]
@@ -883,5 +888,115 @@ fn logs_clean(world: &mut GatewayWorld) {
         assert!(!lower.contains(&hex[..12]), "hex leaked");
         assert!(!text.contains(&spaced), "byte list leaked");
         assert!(!text.contains(&packed), "byte list leaked");
+    }
+}
+
+#[when(regex = r#"^"(\w+)" 送出在 epoch (\d+) 做的 commit "(\w+)"，加入 "(\w+)" 並移除 "(\w+)"$"#)]
+fn commit_with_change(
+    world: &mut GatewayWorld,
+    device: String,
+    epoch: u64,
+    alias: String,
+    added: String,
+    removed: String,
+) {
+    let envelope = world.envelope(&alias, &device, EnvelopeKind::Handshake, epoch);
+    world.handle(
+        &device,
+        Frame::Commit {
+            envelope,
+            add: vec![device_id(&added)],
+            remove: vec![device_id(&removed)],
+        },
+    );
+}
+
+#[given("佇列下一次寫入 commit 會失敗")]
+fn fail_next_commit(world: &mut GatewayWorld) {
+    world.core().queue().fail_next_commit = true;
+}
+
+#[then(regex = r#"^"(\w+)" 收到 "(\w+)" 暫時無法保存的回應$"#)]
+fn unavailable(world: &mut GatewayWorld, device: String, alias: String) {
+    let id = message_id(&alias);
+    let frames = world.connection(&device).outbox.frames();
+    assert!(frames.contains(&Frame::Rejected {
+        id,
+        reason: sovra_ports::server::SendRejection::Unavailable,
+    }));
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| matches!(frame, Frame::Accepted { id: got, .. } if *got == id)),
+        "{frames:?}"
+    );
+}
+
+#[then(regex = r#"^"(\w+)" (是|不是)群組 "(\w+)" 的佇列成員$"#)]
+fn queue_member(world: &mut GatewayWorld, device: String, is: String, group: String) {
+    let member = world
+        .core()
+        .queue()
+        .is_member(group_id(&group), device_id(&device));
+    assert_eq!(member, is == "是");
+}
+
+#[then(regex = r#"^"(\w+)" 收到群組 "(\w+)" 的非成員回應$"#)]
+fn not_member(world: &mut GatewayWorld, device: String, group: String) {
+    let frames = world.connection(&device).outbox.frames();
+    assert!(frames.contains(&Frame::NotMember {
+        group: group_id(&group)
+    }));
+}
+
+#[then(regex = r#"^"(\w+)" 的連線仍開啟，送出緩衝沒有超過未確認上限$"#)]
+fn open_within_window(world: &mut GatewayWorld, device: String) {
+    still_open(world, device.clone());
+    let queued = world.connection(&device).outbox.queued();
+    assert!(queued > 0 && queued <= world.limits.max_unacked, "{queued}");
+}
+
+#[then(regex = r#"^"(\w+)" 的連線仍開啟$"#)]
+fn still_open(world: &mut GatewayWorld, device: String) {
+    let connection = world.connection(&device);
+    assert!(!connection.outbox.is_closed());
+    let session = connection.session.unwrap();
+    assert!(world.core().is_attached(session));
+}
+
+#[when(
+    regex = r#"^"(\w+)" 送出 (\d+) 則一般訊息，"(\w+)" 每次只讀一則並確認，期間時間經過 (\d+) 秒$"#
+)]
+fn slow_reader(
+    world: &mut GatewayWorld,
+    sender: String,
+    count: usize,
+    reader: String,
+    seconds: u64,
+) {
+    let group = world.group();
+    world.connection(&reader).outbox.stop_reading();
+    let read_and_ack = |world: &mut GatewayWorld| -> bool {
+        let Some(Frame::Deliver { seq, envelope, .. }) =
+            world.connection(&reader).outbox.read_one()
+        else {
+            return false;
+        };
+        let alias = alias_of(envelope.id, &world.messages);
+        world.batched.push((seq, alias));
+        world.handle(&reader, Frame::Ack { group, upto: seq });
+        true
+    };
+    for n in 1..=count {
+        send(world, sender.clone(), format!("n{n}"));
+        // Bandwidth-limited: the reader takes a long time per delivery,
+        // so the window stays full between its acknowledgements.
+        if n % 2 == 0 {
+            advance(world, seconds);
+            read_and_ack(world);
+        }
+    }
+    while read_and_ack(world) {
+        advance(world, seconds);
     }
 }

@@ -235,17 +235,19 @@ async fn two_devices_exchange_and_a_reconnect_catches_up_without_duplicates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_slow_client_is_disconnected_and_resumes_without_loss() {
-    const COUNT: u128 = 160;
+async fn a_stalled_client_is_disconnected_and_resumes_without_loss() {
+    const COUNT: u128 = 40;
     const SIZE: usize = 64 * 1024;
     let limits = Limits {
         batch: 4,
         batch_bytes: 256 * 1024,
+        max_unacked: 8,
+        max_unacked_bytes: 512 * 1024,
+        stall_secs: 1,
         ..Limits::default()
     };
     let settings = Settings {
-        outbox_frames: 8,
-        outbox_bytes: 1024 * 1024,
+        sweep_interval: Duration::from_millis(200),
         ..Settings::default()
     };
     let address = start(limits, settings).await;
@@ -253,18 +255,19 @@ async fn a_slow_client_is_disconnected_and_resumes_without_loss() {
     let mut b = Client::connect(address, B).await;
     b.send(Frame::Resume { group: GROUP }).await;
 
-    // B stops reading while A sends about 10 MiB of ciphertext.
+    // B stops reading and acknowledging while A keeps sending.
     for id in 1..=COUNT {
         assert_eq!(a.post(A, id, SIZE).await, Seq(id as u64));
     }
+    tokio::time::sleep(Duration::from_secs(3)).await;
 
-    // B finds what the kernel buffered, then the closed connection.
+    // B finds at most one window of deliveries, then the closed connection.
     let mut before = 0;
     while let Some(frame) = b.next().await {
         assert!(matches!(frame, Frame::Deliver { .. }), "{frame:?}");
         before += 1;
     }
-    assert!(before < COUNT, "the server closed the slow connection");
+    assert!(before <= limits.max_unacked, "the window bounds deliveries");
 
     let mut b = Client::connect(address, B).await;
     b.send(Frame::Resume { group: GROUP }).await;
@@ -287,6 +290,43 @@ async fn a_slow_client_is_disconnected_and_resumes_without_loss() {
         .await;
     }
     assert!(b.quiet().await, "nothing is delivered twice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_reads_and_acknowledges_one_at_a_time_stays_connected() {
+    const COUNT: u128 = 60;
+    let limits = Limits {
+        max_unacked: 4,
+        stall_secs: 1,
+        ..Limits::default()
+    };
+    let settings = Settings {
+        sweep_interval: Duration::from_millis(100),
+        ..Settings::default()
+    };
+    let address = start(limits, settings).await;
+    let mut a = Client::connect(address, A).await;
+    let mut b = Client::connect(address, B).await;
+    b.send(Frame::Resume { group: GROUP }).await;
+    let sender = tokio::spawn(async move {
+        for id in 1..=COUNT {
+            a.post(A, id, 32 * 1024).await;
+        }
+        a
+    });
+    for expected in 1..=COUNT as u64 {
+        let (seq, id) = b.delivery().await;
+        assert_eq!((seq, id), (Seq(expected), MessageId(u128::from(expected))));
+        // A slow reader: each delivery takes longer than one sweep.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        b.send(Frame::Ack {
+            group: GROUP,
+            upto: seq,
+        })
+        .await;
+    }
+    let _a = sender.await.unwrap();
+    assert!(b.quiet().await, "still connected and nothing extra arrives");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

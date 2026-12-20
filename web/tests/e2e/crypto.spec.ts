@@ -530,7 +530,9 @@ test("格式不符和永久無法解密的遞送先加密留存，再確認並�
     expect(result.messages).toEqual([{
       ...expected, groupId: "receive-unreadable-group", id: "8", senderId: "peer",
     }]);
-    expect(result.envelopeKeys).toEqual(["ciphertext", "groupId", "id", "senderId", "seq"]);
+    // The delivery carries transport metadata only; the epoch bound is not
+    // persisted with unreadable records (see receive-delivery.test.ts).
+    expect(result.envelopeKeys).toEqual(["ciphertext", "epochBound", "groupId", "id", "senderId", "seq"]);
     expect(result.sameOperation).toBe(true);
     expect(result.wire).not.toContain(expected.threadId);
     expect(result.wire).not.toContain(String(expected.time));

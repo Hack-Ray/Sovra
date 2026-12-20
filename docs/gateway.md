@@ -35,7 +35,7 @@ Gateway 把連線綁定到一台已核准的裝置，將寄出的信封交給 se
 | 訊框（裝置 → 伺服器） | 處理 |
 | --- | --- |
 | `send` | 一般訊息。寄件者必須是通過挑戰的裝置，否則以 `invalid` 關閉。sequencer 確認寄件者在名單且仍登錄後寫入佇列，回 `accepted`。同一個訊息 ID 重送時回原序號，不再寫入或遞送 |
-| `commit` | commit 信封與明文成員標頭 `add`、`remove`。先查佇列的去重紀錄：已接受的重送直接回原序號，不再交給 sequencer。其餘交給 sequencer 做 epoch compare-and-set，衝突回 `conflict`。接受後寫入佇列，再釋放被移除裝置的待收資料，並把新增裝置的游標設在這個 commit 之後 |
+| `commit` | commit 信封與明文成員標頭 `add`、`remove`。先查佇列的去重紀錄：已接受的重送直接回原序號，不再交給 sequencer。其餘交給 sequencer 做 epoch compare-and-set，衝突回 `conflict`。接受後以 `Queue::append_commit` 在佇列資料庫的同一筆交易寫入 commit 並調整成員：被移除的裝置釋放該群組的待收資料，新增的裝置游標設在這個 commit 之後（已停用的裝置略過）。寫入失敗時回 `rejected`（`unavailable`），不回 `accepted`；同一則 commit 重送時直接重試寫入，不再交給 sequencer |
 | `resume` | 從游標開始遞送該群組，之後也即時遞送。每條連線需對每個群組各送一次 |
 | `ack` | 推進自己的游標，並補送下一批。只作用在通過挑戰的裝置，同帳號的其他裝置無法代為確認 |
 
@@ -55,12 +55,16 @@ Gateway 把連線綁定到一台已核准的裝置，將寄出的信封交給 se
 | --- | --- | --- |
 | `Limits::batch` | 64 則 | 每次補送的上限，由 `resume`、`ack` 或新訊息觸發 |
 | `Limits::batch_bytes` | 1 MiB | 每次補送的密文位元組上限，第一則一定送出 |
-| `Limits::max_unacked` | 1,024 則 | 尚未確認的遞送上限，達到後等 `ack` |
-| `Settings::outbox_frames` | 256 個訊框 | 每條連線的送出緩衝 |
-| `Settings::outbox_bytes` | 4 MiB | 每條連線送出緩衝的約略位元組數 |
+| `Limits::max_unacked` | 256 則 | 每個群組尚未確認的遞送上限（未確認視窗），達到後等 `ack` |
+| `Limits::max_unacked_bytes` | 4 MiB | 未確認視窗的密文位元組上限；視窗為空時一定送出一則 |
+| `Limits::stall_secs` | 60 秒 | 視窗已滿、仍有訊息等待，且這段時間沒有任何 `ack`，視為停滯 |
+| `Settings::reply_frames` | 64 個訊框 | 送出緩衝中留給回應（`accepted`、`rejected` 等）的空間 |
+| `Settings::sweep_interval` | 1 秒 | 檢查停滯視窗的間隔 |
 | WebSocket 單則訊息 | 1 MiB | JSON 中位元組陣列約放大四倍 |
 
-送出緩衝要能容納一整批補送，因此正常讀取的 client 不會讓緩衝溢出。client 停止讀取時，新訊息仍會即時推入緩衝。超過任一上限時，伺服器丟棄緩衝內容並直接關閉連線，不另送拒絕訊框。游標只在 `ack` 時推進，所以重連後 `resume` 會從游標補齊，不會漏訊息。
+每條連線的送出緩衝容量由未確認視窗導出（`outbox_capacity`）：訊框數為 `max_unacked + reply_frames`，位元組數為 `max_unacked_bytes` 加一則最大信封，再加每個訊框的固定額外量。遞送一律受未確認視窗限制，因此遞送本身不會讓緩衝溢出。頻寬受限但持續確認的 client 只會等待，不會被斷線。
+
+client 停止讀取或停止確認時，視窗會填滿，新訊息留在佇列。視窗持續滿載、仍有訊息等待，且 `stall_secs` 內沒有任何 `ack`，伺服器就丟棄送出緩衝並直接關閉連線，不另送拒絕訊框。每次 `ack` 都會重設計時。client 不讀取回應、讓回應超過 `reply_frames` 時，也會因緩衝溢出被關閉。游標只在 `ack` 時推進，所以重連後 `resume` 會從游標補齊，不會漏訊息。
 
 ## client 重連退避
 
@@ -103,7 +107,6 @@ gateway 只記固定訊息：連線超過速率、挑戰被拒、連線通過、
 
 ## 已知限制
 
-- 伺服器在 commit 已被 sequencer 接受、尚未寫入佇列時當機，會留下沒有 commit 紀錄的 epoch。兩者在不同資料庫檔，無法放進同一筆交易。這種情況下重送會得到 `conflict`，需要改用重新加入流程。
-- commit 被接受後，佇列的成員調整若失敗不會回報給寄件者。被移除的裝置可能多保留待收資料，直到之後清理。
+- sequencer 與佇列在不同資料庫檔，commit 的 epoch 推進與寫入佇列無法放進同一筆交易。sequencer 接受後寫入佇列失敗時（例如佇列資料庫暫時無法寫入），gateway 回 `rejected`（`unavailable`），並在記憶體保留這則 commit（上限 1,024 則）。寄件者以同一訊息 ID 重送時會重試寫入，不再交給 sequencer。若伺服器在重送前重啟、這筆保留被淘汰，或寄件者不再重送，該 epoch 就沒有 commit 紀錄：群組其他成員收不到這個 commit，之後在新 epoch 的訊息也無法解密，重送只會得到 `conflict`，需要改用重新加入流程。寫入佇列持續失敗時，群組也會停在同樣的狀態。
 - Welcome 的遞送與群組建立還沒有線上訊框。
 - 裝置狀態每次都重播該角色的簽章紀錄。角色裝置數多時要改成快取或只查撤銷狀態。

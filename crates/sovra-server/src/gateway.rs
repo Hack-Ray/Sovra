@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use sovra_gateway::{Accounts, Devices, Flow, Gateway, Outbox, Overflow};
+use sovra_gateway::{Accounts, Devices, Flow, Gateway, Limits, Outbox, Overflow};
 use sovra_ports::{
     server::{Connection, Frame, Inbound, Outbound, PortError, Refusal, Transport},
     Clock,
@@ -24,25 +24,39 @@ use sovra_queue::Queue;
 use sovra_sequencer::Sequencer;
 use tokio::sync::Notify;
 
-/// Per-connection limits applied by the driver.
+/// Per-connection settings applied by the driver.
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
-    /// Frames waiting for the writer. Above this the connection is closed.
-    pub outbox_frames: usize,
-    /// Approximate bytes waiting for the writer. Above this the connection is closed.
-    pub outbox_bytes: usize,
+    /// Room for non-delivery frames (answers, refusals) on top of the
+    /// delivery window. A client that stops reading its answers overflows it.
+    pub reply_frames: usize,
     /// Wall-clock wait for the challenge answer.
     pub auth_timeout: Duration,
+    /// How often stalled delivery windows are checked.
+    pub sweep_interval: Duration,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            outbox_frames: 256,
-            outbox_bytes: 4 * 1024 * 1024,
+            reply_frames: 64,
             auth_timeout: Duration::from_secs(30),
+            sweep_interval: Duration::from_secs(1),
         }
     }
+}
+
+/// Largest ciphertext the window may admit beyond its byte limit: an empty
+/// window always takes one delivery, and one WebSocket message caps it.
+const MAX_ENVELOPE_BYTES: usize = websocket::MAX_MESSAGE_BYTES;
+const FRAME_OVERHEAD: usize = 128;
+
+/// The send buffer capacity derived from the delivery window, so deliveries
+/// within the window never overflow it: `(frames, bytes)`.
+pub fn outbox_capacity(limits: Limits, settings: Settings) -> (usize, usize) {
+    let frames = limits.max_unacked + settings.reply_frames;
+    let bytes = limits.max_unacked_bytes + MAX_ENVELOPE_BYTES + frames * FRAME_OVERHEAD;
+    (frames, bytes)
 }
 
 pub type SharedGateway<Q, S, D, A> = Arc<Mutex<Gateway<Q, S, D, A, BoundedOutbox>>>;
@@ -51,6 +65,7 @@ pub struct Driver<Q, S, D, A> {
     gateway: SharedGateway<Q, S, D, A>,
     clock: Arc<dyn Clock>,
     settings: Settings,
+    capacity: (usize, usize),
 }
 
 impl<Q, S, D, A> Driver<Q, S, D, A>
@@ -65,10 +80,12 @@ where
         clock: Arc<dyn Clock>,
         settings: Settings,
     ) -> Arc<Self> {
+        let capacity = outbox_capacity(gateway.limits(), settings);
         Arc::new(Self {
             gateway: Arc::new(Mutex::new(gateway)),
             clock,
             settings,
+            capacity,
         })
     }
 
@@ -77,14 +94,23 @@ where
         &self.gateway
     }
 
-    /// Accept connections until the transport fails.
+    /// Accept connections until the transport fails, and close stalled
+    /// connections on every sweep interval.
     pub async fn serve<T: Transport>(self: Arc<Self>, transport: T) -> PortError {
+        let mut sweep = tokio::time::interval(self.settings.sweep_interval);
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match transport.accept().await {
-                Ok(connection) => {
-                    tokio::spawn(self.clone().connection(connection));
+            tokio::select! {
+                accepted = transport.accept() => match accepted {
+                    Ok(connection) => {
+                        tokio::spawn(self.clone().connection(connection));
+                    }
+                    Err(error) => return error,
+                },
+                _ = sweep.tick() => {
+                    let now = self.clock.now_unix();
+                    self.run(move |gateway| gateway.sweep(now)).await;
                 }
-                Err(error) => return error,
             }
         }
     }
@@ -125,7 +151,7 @@ where
                 return refuse(outbound, Refusal::Unauthorized).await;
             }
         };
-        let outbox = BoundedOutbox::new(self.settings);
+        let outbox = BoundedOutbox::new(self.capacity.0, self.capacity.1);
         let attached = outbox.clone();
         let now = self.clock.now_unix();
         let id = match self
@@ -215,12 +241,12 @@ struct OutboxState {
 }
 
 impl BoundedOutbox {
-    pub fn new(settings: Settings) -> Self {
+    pub fn new(max_frames: usize, max_bytes: usize) -> Self {
         Self(Arc::new(OutboxInner {
             state: Mutex::default(),
             notify: Notify::new(),
-            max_frames: settings.outbox_frames,
-            max_bytes: settings.outbox_bytes,
+            max_frames,
+            max_bytes,
         }))
     }
 
@@ -272,10 +298,9 @@ impl BoundedOutbox {
 }
 
 fn weight(frame: &Frame) -> usize {
-    const OVERHEAD: usize = 128;
     match frame {
-        Frame::Deliver { envelope, .. } => OVERHEAD + envelope.ciphertext.len(),
-        _ => OVERHEAD,
+        Frame::Deliver { envelope, .. } => FRAME_OVERHEAD + envelope.ciphertext.len(),
+        _ => FRAME_OVERHEAD,
     }
 }
 
@@ -318,16 +343,53 @@ impl Outbox for BoundedOutbox {
 mod tests {
     use super::*;
 
-    fn settings(frames: usize) -> Settings {
-        Settings {
-            outbox_frames: frames,
-            ..Settings::default()
+    fn outbox(frames: usize) -> BoundedOutbox {
+        BoundedOutbox::new(frames, usize::MAX)
+    }
+
+    #[test]
+    fn the_outbox_holds_a_full_delivery_window_plus_answers() {
+        let limits = Limits::default();
+        let settings = Settings::default();
+        let (frames, bytes) = outbox_capacity(limits, settings);
+        assert!(frames >= limits.max_unacked + settings.reply_frames);
+        // A full window: max_unacked frames, max_unacked_bytes of ciphertext
+        // plus one oversized first delivery.
+        assert!(
+            bytes
+                >= limits.max_unacked_bytes
+                    + MAX_ENVELOPE_BYTES
+                    + (limits.max_unacked + settings.reply_frames) * FRAME_OVERHEAD
+        );
+        assert!(limits.batch <= limits.max_unacked);
+        assert!(limits.batch_bytes <= limits.max_unacked_bytes);
+
+        let outbox = BoundedOutbox::new(frames, bytes);
+        let envelope = sovra_protocol::Envelope {
+            id: sovra_protocol::MessageId(1),
+            group: sovra_protocol::GroupId(1),
+            sender: sovra_protocol::DeviceId(1),
+            kind: sovra_protocol::EnvelopeKind::Application,
+            epoch: sovra_protocol::Epoch(0),
+            ciphertext: vec![0; limits.max_unacked_bytes / limits.max_unacked],
+        };
+        for seq in 0..limits.max_unacked {
+            let frame = Frame::Deliver {
+                seq: sovra_protocol::Seq(seq as u64),
+                epoch_bound: sovra_protocol::Epoch(0),
+                envelope: envelope.clone(),
+            };
+            assert_eq!(outbox.push(frame), Ok(()), "delivery {seq}");
         }
+        for _ in 0..settings.reply_frames {
+            assert_eq!(outbox.push(Frame::Ready), Ok(()));
+        }
+        assert_eq!(outbox.push(Frame::Ready), Err(Overflow));
     }
 
     #[tokio::test]
     async fn overflow_closes_and_drops_queued_frames() {
-        let outbox = BoundedOutbox::new(settings(2));
+        let outbox = outbox(2);
         assert_eq!(outbox.push(Frame::Ready), Ok(()));
         assert_eq!(outbox.push(Frame::Ready), Ok(()));
         assert_eq!(outbox.push(Frame::Ready), Err(Overflow));
@@ -338,7 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminate_replaces_queued_frames_with_the_refusal() {
-        let outbox = BoundedOutbox::new(settings(8));
+        let outbox = outbox(8);
         outbox.push(Frame::Ready).unwrap();
         outbox.terminate(Some(Frame::Refused(Refusal::Unauthorized)));
         assert_eq!(

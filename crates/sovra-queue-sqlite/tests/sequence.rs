@@ -240,3 +240,55 @@ fn recorded_returns_the_dedup_record_without_appending() {
     }));
     assert_eq!(q.pending(GROUP, B, 10).unwrap().len(), 1);
 }
+
+#[test]
+fn append_commit_applies_membership_in_the_same_transaction() {
+    const D: DeviceId = DeviceId(4);
+    let mut q = queue(10);
+    q.append(envelope(A, 1, EnvelopeKind::Application)).unwrap();
+    let commit = envelope(A, 2, EnvelopeKind::Handshake);
+    assert_eq!(
+        q.append_commit(commit.clone(), &[D], &[C]),
+        Ok(outcome(2, &[]))
+    );
+
+    // C's backlog in this group is released; D starts after the commit.
+    assert_eq!(q.pending(GROUP, C, 10), Err(QueueError::NotAMember));
+    assert_eq!(q.pending(GROUP, D, 10).unwrap(), []);
+    let after = envelope(A, 3, EnvelopeKind::Application);
+    q.append(after.clone()).unwrap();
+    assert_eq!(q.pending(GROUP, D, 10).unwrap(), [(Seq(3), after)]);
+
+    // A resend is answered from the original append and changes nothing.
+    q.ack(GROUP, D, Seq(3)).unwrap();
+    assert!(matches!(
+        q.append_commit(commit, &[C], &[D]),
+        Err(AppendError::Duplicate { outcome }) if outcome.seq == Seq(2)
+    ));
+    assert_eq!(q.pending(GROUP, C, 10), Err(QueueError::NotAMember));
+    assert_eq!(q.pending(GROUP, D, 10).unwrap(), []);
+}
+
+#[test]
+fn append_commit_skips_deactivated_devices_and_rolls_back_as_a_unit() {
+    const D: DeviceId = DeviceId(4);
+    let mut q = queue(10);
+    q.add_member(GROUP, D).unwrap();
+    q.deactivate(D).unwrap();
+    let commit = envelope(A, 5, EnvelopeKind::Handshake);
+    q.append_commit(commit, &[D], &[]).unwrap();
+    assert_eq!(q.pending(GROUP, D, 10), Err(QueueError::NotAMember));
+
+    // A sender outside the queue stores neither the commit nor the change.
+    let stranger = envelope(DeviceId(9), 6, EnvelopeKind::Handshake);
+    assert_eq!(
+        q.append_commit(stranger, &[DeviceId(10)], &[B]),
+        Err(AppendError::NotAMember)
+    );
+    assert_eq!(q.recorded(GROUP, MessageId(6)), Ok(None));
+    assert_eq!(
+        q.pending(GROUP, DeviceId(10), 10),
+        Err(QueueError::NotAMember)
+    );
+    assert_eq!(q.pending(GROUP, B, 10).unwrap().len(), 1);
+}

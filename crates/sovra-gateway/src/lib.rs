@@ -16,7 +16,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sovra_ports::server::{
     ChallengeNonce, DeviceSignature, Frame, Refusal, SendRejection, SessionToken,
 };
-use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, GroupId, Seq};
+use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, GroupId, MessageId, Seq};
 use sovra_queue::{AppendError, Queue, QueueError};
 use sovra_sequencer::{CommitError, MembershipChange, Sequencer};
 
@@ -81,8 +81,17 @@ pub struct Limits {
     pub batch: usize,
     /// Ciphertext bytes per refill; the first delivery is always sent.
     pub batch_bytes: usize,
-    /// Deliveries a connection may hold without an acknowledgement.
+    /// Deliveries per group a connection may hold without an
+    /// acknowledgement. The server sizes each send buffer from this window,
+    /// so deliveries alone never overflow it.
     pub max_unacked: usize,
+    /// Ciphertext bytes per group held without an acknowledgement. An empty
+    /// window always takes one delivery.
+    pub max_unacked_bytes: usize,
+    /// A window that stays full while entries wait, without an
+    /// acknowledgement for this long, marks a stalled client; its
+    /// connection is closed and it resumes from the cursor on reconnect.
+    pub stall_secs: u64,
 }
 
 impl Default for Limits {
@@ -92,7 +101,9 @@ impl Default for Limits {
             connections_per_second: 100,
             batch: 64,
             batch_bytes: 1024 * 1024,
-            max_unacked: 1_024,
+            max_unacked: 256,
+            max_unacked_bytes: 4 * 1024 * 1024,
+            stall_secs: 60,
         }
     }
 }
@@ -122,13 +133,33 @@ pub enum Flow {
 #[derive(Default)]
 struct Window {
     sent: Option<Seq>,
-    unacked: VecDeque<Seq>,
+    unacked: VecDeque<(Seq, usize)>,
+    unacked_bytes: usize,
+    /// Entries are waiting but the window is full.
+    blocked: bool,
+    blocked_since: Option<u64>,
 }
 
 struct Session<O> {
     id: SessionId,
     outbox: O,
     groups: HashMap<GroupId, Window>,
+}
+
+/// Commits the sequencer accepted but the queue failed to store, kept in
+/// memory so a resend can finish storing them. Lost on restart.
+const MAX_UNSTORED: usize = 1_024;
+
+struct Unstored {
+    envelope: Envelope,
+    add: Vec<DeviceId>,
+    remove: Vec<DeviceId>,
+}
+
+impl Unstored {
+    fn matches(&self, envelope: &Envelope, add: &[DeviceId], remove: &[DeviceId]) -> bool {
+        &self.envelope == envelope && self.add == add && self.remove == remove
+    }
 }
 
 pub struct Gateway<Q, S, D, A, O> {
@@ -139,6 +170,7 @@ pub struct Gateway<Q, S, D, A, O> {
     limits: Limits,
     sessions: HashMap<DeviceId, Session<O>>,
     owners: HashMap<SessionId, DeviceId>,
+    unstored: HashMap<(GroupId, MessageId), Unstored>,
     next_session: u64,
     admitted: (u64, u32),
 }
@@ -160,6 +192,7 @@ where
             limits,
             sessions: HashMap::new(),
             owners: HashMap::new(),
+            unstored: HashMap::new(),
             next_session: 0,
             admitted: (0, 0),
         }
@@ -282,6 +315,29 @@ where
         }
     }
 
+    /// Close connections whose window has stayed full, with entries
+    /// waiting, for `stall_secs`. The driver calls this periodically.
+    pub fn sweep(&mut self, now: u64) {
+        let stall = self.limits.stall_secs;
+        let mut stalled = vec![];
+        for (device, session) in &mut self.sessions {
+            for window in session.groups.values_mut() {
+                if !window.blocked {
+                    window.blocked_since = None;
+                    continue;
+                }
+                let since = *window.blocked_since.get_or_insert(now);
+                if now.saturating_sub(since) >= stall {
+                    stalled.push(*device);
+                    break;
+                }
+            }
+        }
+        for device in stalled {
+            self.drop_session(device);
+        }
+    }
+
     /// Close a connection with a refusal, such as after an undecodable frame.
     pub fn refuse(&mut self, id: SessionId, refusal: Refusal) {
         if let Some(&device) = self.owners.get(&id) {
@@ -375,37 +431,60 @@ where
             Ok(None) => {}
             Err(_) => return self.reject(device, id, SendRejection::Unavailable),
         }
-        let change = MembershipChange { add, remove };
-        match self.sequencer.accept_commit(group, seen, device, change) {
-            Ok(_) => {}
-            Err(CommitError::Conflict { current }) => {
-                return self.reply(device, Frame::Conflict { id, current })
+        let key = (group, id);
+        match self.unstored.get(&key) {
+            // The sequencer accepted this commit, but storing it failed.
+            // Retry the store instead of the epoch check it already passed.
+            Some(pending) if pending.matches(&envelope, add, remove) => {}
+            Some(_) => return self.reject(device, id, SendRejection::MessageIdConflict),
+            None => {
+                let change = MembershipChange { add, remove };
+                match self.sequencer.accept_commit(group, seen, device, change) {
+                    Ok(_) => {}
+                    Err(CommitError::Conflict { current }) => {
+                        return self.reply(device, Frame::Conflict { id, current })
+                    }
+                    Err(
+                        CommitError::NotAMember
+                        | CommitError::UnknownGroup
+                        | CommitError::UnregisteredSender,
+                    ) => return self.reject(device, id, SendRejection::NotAMember),
+                    Err(CommitError::Storage | CommitError::EpochExhausted) => {
+                        return self.reject(device, id, SendRejection::Unavailable)
+                    }
+                    Err(_) => return self.reject(device, id, SendRejection::InvalidCommit),
+                }
             }
-            Err(
-                CommitError::NotAMember
-                | CommitError::UnknownGroup
-                | CommitError::UnregisteredSender,
-            ) => return self.reject(device, id, SendRejection::NotAMember),
-            Err(CommitError::Storage | CommitError::EpochExhausted) => {
-                return self.reject(device, id, SendRejection::Unavailable)
-            }
-            Err(_) => return self.reject(device, id, SendRejection::InvalidCommit),
         }
-        let seq = match self.queue.append(envelope) {
+        // The commit and its membership change are stored together, so an
+        // added device never misses what follows and a removed device's
+        // backlog is released. Welcome messages travel out of band.
+        let seq = match self.queue.append_commit(envelope.clone(), add, remove) {
             Ok(outcome) | Err(AppendError::Duplicate { outcome }) => outcome.seq,
-            Err(error) => return self.reject(device, id, rejection(error)),
+            Err(error) => {
+                self.remember_unstored(Unstored {
+                    envelope,
+                    add: add.to_vec(),
+                    remove: remove.to_vec(),
+                });
+                return self.reject(device, id, rejection(error));
+            }
         };
-        // Removed devices release their backlog; added devices start after
-        // this commit and receive their Welcome out of band.
-        for &removed in remove {
-            let _ = self.queue.remove_member(group, removed);
-        }
-        for &added in add {
-            let _ = self.queue.add_member(group, added);
-        }
+        self.unstored.remove(&key);
         let flow = self.reply(device, Frame::Accepted { id, seq });
         self.wake_members(group, device);
         flow
+    }
+
+    fn remember_unstored(&mut self, commit: Unstored) {
+        let key = (commit.envelope.group, commit.envelope.id);
+        if self.unstored.len() >= MAX_UNSTORED && !self.unstored.contains_key(&key) {
+            // Bounded memory: an evicted commit is the same as a restart.
+            if let Some(oldest) = self.unstored.keys().next().copied() {
+                self.unstored.remove(&oldest);
+            }
+        }
+        self.unstored.insert(key, commit);
     }
 
     fn ack(&mut self, device: DeviceId, group: GroupId, upto: Seq) -> Flow {
@@ -421,8 +500,14 @@ where
             .get_mut(&device)
             .and_then(|session| session.groups.get_mut(&group))
         {
-            while window.unacked.front().is_some_and(|seq| *seq <= upto) {
+            // Any acknowledgement is progress: the stall timer restarts.
+            window.blocked_since = None;
+            while let Some(&(seq, bytes)) = window.unacked.front() {
+                if seq > upto {
+                    break;
+                }
                 window.unacked.pop_front();
+                window.unacked_bytes -= bytes;
             }
         }
         self.refill(device, group)
@@ -471,25 +556,30 @@ where
         let Some(window) = session.groups.get_mut(&group) else {
             return Flow::Open;
         };
-        let room = limits
-            .max_unacked
-            .saturating_sub(window.unacked.len())
-            .min(limits.batch);
-        if room == 0 {
+        window.blocked = false;
+        let free = limits.max_unacked.saturating_sub(window.unacked.len());
+        if free == 0 || window.unacked_bytes >= limits.max_unacked_bytes {
+            // Callers refill on a new entry or an acknowledgement; a full
+            // window here means something is waiting.
+            window.blocked = true;
             return Flow::Open;
         }
-        let entries = match queue.pending(group, device, window.unacked.len() + room) {
+        let room = free.min(limits.batch);
+        let limit = window.unacked.len() + room;
+        let entries = match queue.pending(group, device, limit) {
             Ok(entries) => entries,
             Err(QueueError::NotAMember) => return self.not_member(device, group),
             Err(QueueError::DeviceDeactivated) => return self.close(device, Refusal::Unauthorized),
             Err(_) => return self.close(device, Refusal::Unavailable),
         };
+        let maybe_more = entries.len() == limit;
         let sent = window.sent;
         let fresh: Vec<_> = entries
             .into_iter()
             .filter(|(seq, _)| sent.is_none_or(|sent| *seq > sent))
             .collect();
         if fresh.is_empty() {
+            window.blocked_since = None;
             return Flow::Open;
         }
         // All appends are serialized with this read, so the epoch covers
@@ -497,10 +587,16 @@ where
         let Ok(epoch_bound) = sequencer.epoch(group) else {
             return self.close(device, Refusal::Unavailable);
         };
-        let mut bytes = 0_usize;
+        let mut batch_bytes = 0_usize;
         for (pushed, (seq, envelope)) in fresh.into_iter().enumerate() {
-            bytes = bytes.saturating_add(envelope.ciphertext.len());
-            if pushed > 0 && bytes > limits.batch_bytes {
+            let size = envelope.ciphertext.len();
+            if pushed > 0 && batch_bytes.saturating_add(size) > limits.batch_bytes {
+                break;
+            }
+            if !window.unacked.is_empty()
+                && window.unacked_bytes.saturating_add(size) > limits.max_unacked_bytes
+            {
+                window.blocked = true;
                 break;
             }
             let delivery = Frame::Deliver {
@@ -511,8 +607,16 @@ where
             if session.outbox.push(delivery).is_err() {
                 return self.drop_session(device);
             }
+            batch_bytes += size;
             window.sent = Some(seq);
-            window.unacked.push_back(seq);
+            window.unacked.push_back((seq, size));
+            window.unacked_bytes += size;
+        }
+        if window.unacked.len() >= limits.max_unacked && maybe_more {
+            window.blocked = true;
+        }
+        if !window.blocked {
+            window.blocked_since = None;
         }
         Flow::Open
     }

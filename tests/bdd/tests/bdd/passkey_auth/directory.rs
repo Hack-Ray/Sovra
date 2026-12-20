@@ -567,3 +567,182 @@ async fn rotate_expired_fallback(world: &mut PasskeyWorld) {
     f.check_history(client).await;
     f.rotate_and_check(client).await;
 }
+
+// ---- Gateway against the real directory and passkey sessions ----
+
+type RealGateway = sovra_gateway::Gateway<
+    crate::gateway::doubles::MemoryQueue,
+    sovra_sequencer::InMemorySequencer,
+    sovra_server::gateway::directory::DirectoryDevices,
+    sovra_server::gateway::directory::PasskeyAccounts,
+    crate::gateway::doubles::TestOutbox,
+>;
+
+pub(super) struct GatewayHarness {
+    core: RealGateway,
+    root: Option<sovra_gateway::SessionId>,
+    approved: (
+        crate::gateway::doubles::TestOutbox,
+        Option<sovra_gateway::SessionId>,
+    ),
+}
+
+const GROUP: sovra_protocol::GroupId = sovra_protocol::GroupId(0x6A);
+
+fn session_token(client: &Client) -> sovra_ports::server::SessionToken {
+    sovra_ports::server::SessionToken(*Uuid::parse_str(client.token()).unwrap().as_bytes())
+}
+
+fn connect(
+    core: &mut RealGateway,
+    client: &Client,
+    n: u8,
+) -> (
+    crate::gateway::doubles::TestOutbox,
+    Result<sovra_gateway::SessionId, sovra_ports::server::Refusal>,
+) {
+    use sovra_ports::server::{DeviceSignature, Frame};
+    let challenge = core.challenge(1).unwrap();
+    let Frame::Challenge(nonce) = challenge.frame() else {
+        unreachable!()
+    };
+    let signature = key(n).sign(&sovra_gateway::connect_message(&nonce, device(n).id));
+    let answer = Frame::Authenticate {
+        session: session_token(client),
+        device: device(n).id,
+        signature: DeviceSignature(signature.to_bytes()),
+    };
+    let outbox = crate::gateway::doubles::TestOutbox::new(512);
+    let result = core.authenticate(challenge, answer, outbox.clone(), 1);
+    (outbox, result)
+}
+
+#[then("已核准的裝置以目前的 passkey 工作階段通過 gateway 挑戰並收到同角色裝置的訊息")]
+async fn gateway_accepts_approved(world: &mut PasskeyWorld) {
+    use sovra_gateway::{Accounts, Devices};
+    use sovra_ports::server::Frame;
+    use sovra_queue::Queue;
+    use sovra_sequencer::{Leaf, LeafKind, Sequencer};
+    use sovra_server::gateway::directory::{DirectoryDevices, PasskeyAccounts};
+
+    let client = world.client.as_ref().unwrap();
+    let directory = sovra_server::registry::open_directory(
+        rusqlite::Connection::open(&client.metadata).unwrap(),
+    )
+    .unwrap();
+    let mut devices = DirectoryDevices(directory);
+    let accounts = PasskeyAccounts(client.sessions.clone());
+    // The account from the passkey session and the directory owner agree,
+    // byte for byte.
+    let owner = devices.active(device(2).id).unwrap().unwrap();
+    assert_eq!(owner.signing_key, device(2).signing_key);
+    assert_eq!(
+        accounts.account(&session_token(client)),
+        Some(owner.account)
+    );
+
+    let ids = [device(1).id, device(2).id];
+    let mut sequencer = sovra_sequencer::InMemorySequencer::new(
+        sovra_sequencer::MembershipLimits::default(),
+        ids.map(|device| Leaf {
+            device,
+            kind: LeafKind::Member,
+        }),
+    );
+    sequencer.create_group(GROUP, ids[0], &ids).unwrap();
+    let mut queue = crate::gateway::doubles::MemoryQueue::default();
+    for id in ids {
+        queue.add_member(GROUP, id).unwrap();
+    }
+    let mut core = sovra_gateway::Gateway::new(
+        queue,
+        sequencer,
+        devices,
+        accounts,
+        sovra_gateway::Limits::default(),
+    );
+    let (_, root) = connect(&mut core, client, 1);
+    let (outbox, approved) = connect(&mut core, client, 2);
+    let (root, approved) = (root.unwrap(), approved.unwrap());
+    core.handle(approved, Frame::Resume { group: GROUP });
+    let envelope = sovra_protocol::Envelope {
+        id: sovra_protocol::MessageId(1),
+        group: GROUP,
+        sender: device(1).id,
+        kind: sovra_protocol::EnvelopeKind::Application,
+        epoch: sovra_protocol::Epoch(0),
+        ciphertext: b"opaque".to_vec(),
+    };
+    core.handle(root, Frame::Send(envelope));
+    assert!(outbox
+        .frames()
+        .iter()
+        .any(|frame| matches!(frame, Frame::Deliver { seq, .. } if seq.0 == 1)));
+    world.gateway = Some(GatewayHarness {
+        core,
+        root: Some(root),
+        approved: (outbox, Some(approved)),
+    });
+}
+
+#[when("根裝置透過目錄端點撤銷已核准的裝置")]
+async fn revoke_approved(world: &mut PasskeyWorld) {
+    let client = world.client.as_ref().unwrap();
+    let f = world.directory.as_mut().unwrap();
+    let position = f.log.next_log_position().unwrap();
+    let mut rev = Revocation {
+        device: device(2).id,
+        revoker: device(1).id,
+        signature: [0; 64],
+        log_seq: position.seq,
+    };
+    rev.signature = key(1)
+        .sign(&rev.signing_message_v2(f.persona, position.previous_hash))
+        .to_bytes();
+    let request = json!({
+        "persona":id(f.persona.0), "device":id(device(2).id.0), "revoker":id(device(1).id.0),
+        "signature":&rev.signature[..], "log_seq":position.seq,
+    });
+    client
+        .directory("revoke", request, StatusCode::NO_CONTENT)
+        .await;
+    let mut events = f.log.events().to_vec();
+    events.push(DeviceEvent::RevokedV2(rev));
+    f.log.update(&events).unwrap();
+}
+
+#[then("目錄查不到已撤銷裝置的有效金鑰，gateway 拒絕它的續傳、確認與新連線")]
+async fn gateway_rejects_revoked(world: &mut PasskeyWorld) {
+    use sovra_gateway::Devices;
+    use sovra_ports::server::{Frame, Refusal};
+
+    let client = world.client.as_ref().unwrap();
+    let harness = world.gateway.as_mut().unwrap();
+    assert_eq!(harness.core.devices().active(device(2).id), Ok(None));
+    assert!(harness
+        .core
+        .devices()
+        .active(device(1).id)
+        .unwrap()
+        .is_some());
+
+    let (outbox, session) = &harness.approved;
+    let before = outbox.frames().len();
+    harness.core.handle(
+        session.unwrap(),
+        Frame::Ack {
+            group: GROUP,
+            upto: sovra_protocol::Seq(1),
+        },
+    );
+    let frames = outbox.frames();
+    assert_eq!(frames[before..], [Frame::Refused(Refusal::Unauthorized)]);
+    assert_eq!(
+        harness.core.queue().cursor(GROUP, device(2).id),
+        Some(sovra_protocol::Seq(0))
+    );
+    let (_, again) = connect(&mut harness.core, client, 2);
+    assert_eq!(again, Err(Refusal::Unauthorized));
+    // The root device keeps its connection and can still be authenticated.
+    assert!(harness.core.is_attached(harness.root.unwrap()));
+}

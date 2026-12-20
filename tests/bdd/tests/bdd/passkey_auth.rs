@@ -8,7 +8,7 @@ use axum::{
 };
 use cucumber::{given, then, when};
 use serde_json::{json, Value};
-use sovra_server::auth::{router, Config};
+use sovra_server::auth::{router_with_sessions, Config, Sessions};
 use tower::ServiceExt;
 use webauthn_authenticator_rs::{
     prelude::{Url, WebauthnAuthenticator},
@@ -23,6 +23,7 @@ const ORIGIN: &str = "https://sovra.test";
 pub struct PasskeyWorld {
     client: Option<Client>,
     directory: Option<directory::Fixture>,
+    gateway: Option<directory::GatewayHarness>,
 }
 
 impl fmt::Debug for PasskeyWorld {
@@ -37,6 +38,7 @@ struct Client {
     _dir: tempfile::TempDir,
     metadata: PathBuf,
     router: Router,
+    sessions: Sessions,
     authenticator: WebauthnAuthenticator<SoftPasskey>,
     login: String,
     assertion: Option<Value>,
@@ -70,11 +72,13 @@ impl Client {
             connection.execute_batch(schema).unwrap();
         }
         drop(connection);
-        let router = router(Config::new("sovra.test", ORIGIN).unwrap(), &metadata).unwrap();
+        let (router, sessions) =
+            router_with_sessions(Config::new("sovra.test", ORIGIN).unwrap(), &metadata).unwrap();
         Self {
             _dir: dir,
             metadata,
             router,
+            sessions,
             authenticator: WebauthnAuthenticator::new(SoftPasskey::new(true)),
             login: String::new(),
             assertion: None,
@@ -150,7 +154,9 @@ impl Client {
     }
 
     fn reopen(&mut self) {
-        self.router = router(Config::new("sovra.test", ORIGIN).unwrap(), &self.metadata).unwrap();
+        (self.router, self.sessions) =
+            router_with_sessions(Config::new("sovra.test", ORIGIN).unwrap(), &self.metadata)
+                .unwrap();
     }
 
     async fn login(&mut self) {
