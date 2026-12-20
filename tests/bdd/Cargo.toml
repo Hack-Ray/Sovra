@@ -18,6 +18,7 @@ openmls = "0.8"
 openmls_basic_credential = "0.5"
 openmls_rust_crypto = "0.5"
 sovra-directory-sqlite = { path = "../../crates/sovra-directory-sqlite" }
+sovra-gateway = { path = "../../crates/sovra-gateway" }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde_json = "1"
 sovra-queue = { path = "../../crates/sovra-queue" }
@@ -27,7 +28,9 @@ sovra-sequencer = { path = "../../crates/sovra-sequencer" }
 sovra-sequencer-sqlite = { path = "../../crates/sovra-sequencer-sqlite" }
 sovra-server = { path = "../../crates/sovra-server" }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
 tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["serde"] }
 webauthn-authenticator-rs = { version = "=0.5.5", features = ["softpasskey"] }

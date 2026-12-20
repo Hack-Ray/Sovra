@@ -3,13 +3,24 @@ mod cold_storage;
 mod database;
 mod r2;
 
-use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode, time::Duration};
+use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
 
 use axum::{http::StatusCode, routing::get, Router};
 use database::Databases;
 use r2::R2Config;
-use sovra_server::auth;
+use sovra_gateway::{Gateway, Limits};
+use sovra_ports::SystemClock;
+use sovra_server::{
+    auth,
+    gateway::{
+        directory::{DirectoryDevices, PasskeyAccounts},
+        websocket, Driver, Settings,
+    },
+};
 use tokio::net::TcpListener;
+
+/// Upgraded sockets waiting for the gateway; more answer 503 before upgrading.
+const GATEWAY_BACKLOG: usize = 64;
 
 struct Config {
     listen: SocketAddr,
@@ -64,9 +75,40 @@ async fn run() -> Result<(), &'static str> {
             .map_err(|_| "initialize SQLite and cold storage")?;
 
     let router = Router::new().route("/healthz", get(|| async { StatusCode::OK }));
-    let router = match config.webauthn {
-        Some(config) => router.merge(auth::router(config, databases.metadata_path())?),
-        None => router,
+    // The gateway needs passkey sessions, so it runs only with WebAuthn.
+    let (router, gateway) = match config.webauthn {
+        Some(config) => {
+            let (auth, sessions) = auth::router_with_sessions(config, databases.metadata_path())?;
+            let (queue, sequencer, directory) = databases
+                .gateway_backend()
+                .map_err(|_| "open gateway storage")?;
+            let driver = Driver::new(
+                Gateway::new(
+                    queue,
+                    sequencer,
+                    DirectoryDevices(directory),
+                    PasskeyAccounts(sessions),
+                    Limits::default(),
+                ),
+                Arc::new(SystemClock),
+                Settings::default(),
+            );
+            let (socket, transport) = websocket::websocket(GATEWAY_BACKLOG);
+            (
+                router.merge(auth).merge(socket),
+                Some(driver.serve(transport)),
+            )
+        }
+        None => (router, None),
+    };
+    let gateway = async {
+        match gateway {
+            Some(serve) => {
+                serve.await;
+                Err("gateway listener")
+            }
+            None => std::future::pending().await,
+        }
     };
     tracing::info!("server ready");
     let serve = async {
@@ -93,5 +135,6 @@ async fn run() -> Result<(), &'static str> {
     tokio::select! {
         result = serve => result,
         result = maintenance => result,
+        result = gateway => result,
     }
 }

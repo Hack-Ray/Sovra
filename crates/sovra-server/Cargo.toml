@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 hmac = "0.12"
 rusqlite = { version = "0.37", features = ["bundled"] }
 same-file = "1"
@@ -16,19 +16,23 @@ sha2 = "0.10"
 sovra-directory = { path = "../sovra-directory" }
 sovra-directory-mls = { path = "../sovra-directory-mls" }
 sovra-directory-sqlite = { path = "../sovra-directory-sqlite" }
+sovra-gateway = { path = "../sovra-gateway" }
 sovra-ports = { path = "../sovra-ports" }
 sovra-protocol = { path = "../sovra-protocol" }
 sovra-queue = { path = "../sovra-queue" }
 sovra-queue-sqlite = { path = "../sovra-queue-sqlite" }
 sovra-sequencer = { path = "../sovra-sequencer" }
 sovra-sequencer-sqlite = { path = "../sovra-sequencer-sqlite" }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["serde", "v4"] }
 webauthn-rs = "=0.5.5"
 
 [dev-dependencies]
+ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
+futures-util = "0.3"
 tempfile = "3"
+tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 webauthn-authenticator-rs = { version = "=0.5.5", features = ["softpasskey"] }
