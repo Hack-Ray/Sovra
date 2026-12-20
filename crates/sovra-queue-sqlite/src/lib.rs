@@ -6,7 +6,7 @@ use sovra_ports::{
     Clock,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
-use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError};
+use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError, Recorded};
 use std::{ops::RangeInclusive, path::PathBuf, time::Instant};
 
 mod cold;
@@ -405,6 +405,41 @@ impl Queue for SqliteQueue {
             release_group_backlog(&tx, &group, &device, now)?;
         }
         tx.commit().map_err(io_error)
+    }
+
+    fn recorded(&self, group: GroupId, id: MessageId) -> Result<Option<Recorded>, QueueError> {
+        let row = self
+            .connection
+            .query_row(
+                "SELECT seq, sender, kind, epoch FROM queue_message_ids
+                 WHERE group_id = ?1 AND message_id = ?2",
+                params![group.0.to_be_bytes(), id.0.to_be_bytes()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, [u8; 16]>(1)?,
+                        row.get::<_, Option<bool>>(2)?,
+                        row.get::<_, Option<[u8; 8]>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(io_error)?;
+        row.map(|(seq, sender, handshake, epoch)| {
+            Ok(Recorded {
+                seq: Seq(u64::try_from(seq).map_err(|_| QueueError::Unavailable)?),
+                sender: DeviceId(u128::from_be_bytes(sender)),
+                kind: handshake.map(|handshake| {
+                    if handshake {
+                        EnvelopeKind::Handshake
+                    } else {
+                        EnvelopeKind::Application
+                    }
+                }),
+                epoch: epoch.map(|epoch| Epoch(u64::from_be_bytes(epoch))),
+            })
+        })
+        .transpose()
     }
 }
 

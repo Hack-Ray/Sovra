@@ -134,6 +134,10 @@ impl Sequencer for SqliteSequencer {
         storage(tx.commit())?;
         Ok(recipients)
     }
+
+    fn epoch(&mut self, group: GroupId) -> Result<Epoch, CommitError> {
+        read_epoch(&self.connection, &group.0.to_be_bytes())
+    }
 }
 
 fn read_registered_recipients(

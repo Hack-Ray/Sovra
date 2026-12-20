@@ -8,7 +8,7 @@
 //!
 //! The queue database is never backed up.
 
-use sovra_protocol::{DeviceId, Envelope, GroupId, Seq};
+use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 
 /// Days without contact after which a device is deactivated.
 pub const DEACTIVATE_AFTER_DAYS: u32 = 90;
@@ -67,6 +67,25 @@ impl From<QueueError> for AppendError {
     }
 }
 
+/// The dedup record of an earlier append. Records written before the kind and
+/// epoch were stored have neither, so they never match a resend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Recorded {
+    pub seq: Seq,
+    pub sender: DeviceId,
+    pub kind: Option<EnvelopeKind>,
+    pub epoch: Option<Epoch>,
+}
+
+impl Recorded {
+    /// True when `envelope` is a resend of the recorded append.
+    pub fn matches(&self, envelope: &Envelope) -> bool {
+        self.sender == envelope.sender
+            && self.kind == Some(envelope.kind)
+            && self.epoch == Some(envelope.epoch)
+    }
+}
+
 /// Storage-agnostic queue. The caller only registers authenticated, approved
 /// membership changes. New devices begin at the head and receive later entries.
 pub trait Queue {
@@ -92,4 +111,8 @@ pub trait Queue {
 
     /// Remove a device after the caller has confirmed its deactivation.
     fn deactivate(&mut self, device: DeviceId) -> Result<(), QueueError>;
+
+    /// Look up the dedup record of a message ID without appending. A commit
+    /// resend is answered from here before it reaches the sequencer again.
+    fn recorded(&self, group: GroupId, id: MessageId) -> Result<Option<Recorded>, QueueError>;
 }

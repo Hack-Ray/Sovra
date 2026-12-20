@@ -220,3 +220,23 @@ fn generated_sequences_track_join_remove_deactivate_and_cold_routes() {
         }
     }
 }
+
+#[test]
+fn recorded_returns_the_dedup_record_without_appending() {
+    let mut q = queue(10);
+    let commit = envelope(A, 7, EnvelopeKind::Handshake);
+    assert_eq!(q.recorded(GROUP, MessageId(7)), Ok(None));
+    q.append(commit.clone()).unwrap();
+    let recorded = q.recorded(GROUP, MessageId(7)).unwrap().unwrap();
+    assert_eq!(recorded.seq, Seq(1));
+    assert!(recorded.matches(&commit));
+    assert!(!recorded.matches(&Envelope {
+        epoch: Epoch(0),
+        ..commit.clone()
+    }));
+    assert!(!recorded.matches(&Envelope {
+        kind: EnvelopeKind::Application,
+        ..commit
+    }));
+    assert_eq!(q.pending(GROUP, B, 10).unwrap().len(), 1);
+}
