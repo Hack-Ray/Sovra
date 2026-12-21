@@ -6,6 +6,12 @@ use sovra_ports::{
 };
 use sovra_protocol::DeviceId;
 
+pub enum Dispatch {
+    Idle,
+    Coalesced,
+    Sent,
+}
+
 pub struct Wake {
     pub device: DeviceId,
     pub online: bool,
@@ -19,17 +25,17 @@ impl Wake {
         &self,
         clock: &dyn Clock,
         provider: &dyn PushProvider,
-    ) -> Result<bool, PortError> {
+    ) -> Result<Dispatch, PortError> {
         if !(self.reminder_due || self.pending && !self.online) {
-            return Ok(false);
+            return Ok(Dispatch::Idle);
         }
         if self
             .last_wake
             .is_some_and(|last| clock.now_unix().saturating_sub(last) < 10)
         {
-            return Ok(false);
+            return Ok(Dispatch::Coalesced);
         }
         provider.wake(self.device)?;
-        Ok(true)
+        Ok(Dispatch::Sent)
     }
 }

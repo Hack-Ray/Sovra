@@ -5,7 +5,7 @@ mod web;
 pub use web::Vapid;
 
 use rusqlite::{params, Connection, OptionalExtension};
-use sovra_gateway::push::Wake;
+use sovra_gateway::push::{Dispatch, Wake};
 use sovra_ports::{
     server::{PortError, PushCommand, PushProvider, PushSettings, Refusal},
     Clock,
@@ -54,18 +54,27 @@ impl Store {
         for id in devices {
             let device = DeviceId(u128::from_be_bytes(id));
             let now = clock.now_unix();
-            let Some((last_wake,reminder_due))=self.db()?.query_row(
+            let subscription = self.db()?.query_row(
                 "SELECT last_wake, EXISTS(SELECT 1 FROM push_reminder WHERE device=?1 AND due<=?2)
-                 FROM push_subscription WHERE device=?1", params![id,now], |r|Ok((r.get(0)?,r.get::<_,bool>(1)?))
-            ).optional()? else {continue};
-            let pending=self.db()?.prepare(
+                 FROM push_subscription WHERE device=?1",
+                params![id, now],
+                |row| Ok((row.get(0)?, row.get::<_, bool>(1)?)),
+            ).optional()?;
+            let Some((last_wake, reminder_due)) = subscription else {
+                continue;
+            };
+            let pending = self.db()?.prepare(
                 "SELECT m.group_id,h.head FROM queue_members m JOIN queue_heads h USING(group_id)
                  WHERE m.device_id=?1 AND h.head>max(m.cursor,m.notified) AND (
                   EXISTS (SELECT 1 FROM queue_application e WHERE e.group_id=m.group_id
                           AND e.seq>max(m.cursor,m.notified) AND e.sender!=?1)
                   OR EXISTS (SELECT 1 FROM queue_handshake e WHERE e.group_id=m.group_id
                           AND e.seq>max(m.cursor,m.notified) AND e.sender!=?1))"
-            )?.query_map([id],|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,i64>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+            )?
+            .query_map([id], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
             let Some(online) = online(device) else {
                 continue;
             };
@@ -76,20 +85,26 @@ impl Store {
                 reminder_due,
                 last_wake,
             };
-            if !wake.dispatch(clock, provider).unwrap_or(false) {
-                continue;
-            }
+            let sent = match wake.dispatch(clock, provider) {
+                Ok(Dispatch::Sent) => true,
+                // Record messages covered by the previous wake, but never
+                // consume a reminder before a successful post at/after T.
+                Ok(Dispatch::Coalesced) if !online && !pending.is_empty() => false,
+                _ => continue,
+            };
 
             let mut db = self.db()?;
             let tx = db.transaction()?;
-            tx.execute(
-                "UPDATE push_subscription SET last_wake=?2 WHERE device=?1",
-                params![id, clock.now_unix()],
-            )?;
-            tx.execute(
-                "DELETE FROM push_reminder WHERE device=?1 AND due<=?2",
-                params![id, now],
-            )?;
+            if sent {
+                tx.execute(
+                    "UPDATE push_subscription SET last_wake=?2 WHERE device=?1",
+                    params![id, clock.now_unix()],
+                )?;
+                tx.execute(
+                    "DELETE FROM push_reminder WHERE device=?1 AND due<=?2",
+                    params![id, now],
+                )?;
+            }
             if !online {
                 for (group, head) in pending {
                     tx.execute(
