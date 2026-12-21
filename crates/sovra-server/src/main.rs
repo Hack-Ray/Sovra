@@ -79,8 +79,8 @@ async fn run() -> Result<(), &'static str> {
     let router = Router::new().route("/healthz", get(|| async { StatusCode::OK }));
     // The gateway needs passkey sessions, so it runs only with WebAuthn.
     let (router, gateway) = match config.webauthn {
-        Some(config) => {
-            let (auth, sessions) = auth::router_with_sessions(config, databases.metadata_path())?;
+        Some(webauthn) => {
+            let (auth, sessions) = auth::router_with_sessions(webauthn, databases.metadata_path())?;
             let (queue, sequencer, directory) = databases
                 .gateway_backend()
                 .map_err(|_| "open gateway storage")?;

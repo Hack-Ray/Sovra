@@ -9,6 +9,7 @@ publish.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 base64ct = { version = "1", features = ["alloc"] }
 hmac = "0.12"
+httpdate = "1"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 same-file = "1"

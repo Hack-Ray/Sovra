@@ -2,7 +2,6 @@
 //! encryption keys are required. curl reads sensitive options only on stdin.
 use base64ct::{Base64UrlUnpadded as B64, Encoding};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use sovra_ports::{Clock, SystemClock};
 use std::{
     env,
     io::Write,
@@ -75,11 +74,11 @@ impl Vapid {
         let signature: Signature = self.signer.try_sign(input.as_bytes()).ok()?;
         let token = format!("{}.{}", input, B64::encode_string(&signature.to_bytes()));
         let key = public_key(&self.signer);
-        Some(format!("url = \"{endpoint}\"\nheader = \"Authorization: vapid t={token}, k={key}\"\nheader = \"TTL: 60\"\nheader = \"Content-Length: 0\"\n"))
+        Some(format!("url = \"{endpoint}\"\nheader = \"Authorization: vapid t={token}, k={key}\"\nheader = \"TTL: 86400\"\nheader = \"Content-Length: 0\"\n"))
     }
 
-    pub(super) fn send(&self, endpoint: &str) -> Option<u16> {
-        let request = self.request(endpoint, SystemClock.now_unix())?;
+    pub(super) fn send(&self, endpoint: &str, now: u64) -> Option<(u16, u64)> {
+        let request = self.request(endpoint, now)?;
         let mut child = Command::new("curl")
             .env_clear()
             .env("PATH", env::var_os("PATH")?)
@@ -96,7 +95,7 @@ impl Vapid {
                 "--output",
                 "/dev/null",
                 "--write-out",
-                "%{http_code}",
+                "%{http_code}\n%header{retry-after}",
                 "--config",
                 "-",
             ])
@@ -111,8 +110,25 @@ impl Vapid {
         if !output.status.success() {
             return None;
         }
-        std::str::from_utf8(&output.stdout).ok()?.parse().ok()
+        parse_response(&output.stdout, now)
     }
+}
+
+fn parse_response(output: &[u8], now: u64) -> Option<(u16, u64)> {
+    let (status, retry_after) = std::str::from_utf8(output).ok()?.split_once('\n')?;
+    let retry_after = retry_after.trim();
+    let delay = retry_after
+        .parse()
+        .ok()
+        .or_else(|| {
+            httpdate::parse_http_date(retry_after)
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|time| time.as_secs().saturating_sub(now))
+        })
+        .unwrap_or(0);
+    Some((status.parse().ok()?, delay))
 }
 
 fn public_key(signer: &SigningKey) -> String {
@@ -125,6 +141,15 @@ mod tests {
     use p256::ecdsa::signature::Verifier;
 
     #[test]
+    fn parses_retry_after_delta_and_http_date() {
+        assert_eq!(parse_response(b"429\n90", 0), Some((429, 90)));
+        assert_eq!(
+            parse_response(b"503\nThu, 01 Jan 1970 00:01:30 GMT", 10),
+            Some((503, 80))
+        );
+    }
+
+    #[test]
     fn signed_request_has_no_payload_or_device_claims() {
         let vapid = Vapid {
             signer: SigningKey::from_slice(&[1; 32]).unwrap(),
@@ -133,6 +158,7 @@ mod tests {
         let request = vapid
             .request("https://fcm.googleapis.com/send/test", 100)
             .unwrap();
+        assert!(request.contains("TTL: 86400"));
         assert!(request.lines().count() == 4 && request.contains("Content-Length: 0"));
         let token = request
             .split_once("vapid t=")

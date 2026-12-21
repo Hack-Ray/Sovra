@@ -16,7 +16,8 @@ use std::collections::{HashMap, VecDeque};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use sovra_ports::server::{
-    ChallengeNonce, DeviceSignature, Frame, PushSettings, Refusal, SendRejection, SessionToken,
+    ChallengeNonce, DeviceSignature, Frame, PushCommand, PushSettings, Refusal, SendRejection,
+    SessionToken,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use sovra_queue::{AppendError, Queue, QueueError};
@@ -398,15 +399,19 @@ where
         }
         match frame {
             Frame::Push(command) => {
-                let result = self
-                    .push
-                    .as_ref()
-                    .ok_or(Refusal::Unavailable)
-                    .and_then(|settings| settings.apply(device, command));
-                match result {
-                    Ok(()) => self.reply(device, Frame::PushSaved),
-                    Err(reason) => self.close(device, reason),
-                }
+                let result =
+                    self.push.as_ref().ok_or(Refusal::Unavailable).and_then(
+                        |settings| match command {
+                            PushCommand::FetchReminder => {
+                                settings.fetch(device).map(Frame::PushReminder)
+                            }
+                            PushCommand::AckReminder(id) => {
+                                settings.ack(device, id).map(|()| Frame::PushSaved)
+                            }
+                            _ => settings.apply(device, command).map(|()| Frame::PushSaved),
+                        },
+                    );
+                self.reply(device, result.unwrap_or_else(Frame::Refused))
             }
             Frame::Send(envelope) => self.send(device, envelope),
             Frame::Commit {

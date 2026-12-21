@@ -2853,6 +2853,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "hmac",
+ "httpdate",
  "p256",
  "rusqlite",
  "same-file",

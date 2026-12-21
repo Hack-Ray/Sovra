@@ -1,9 +1,6 @@
 //! Gateway wake policy. Only the adapter knows the endpoint or sees the
 //! encrypted reminder. A failed wake remains eligible for retry.
-use sovra_ports::{
-    server::{PortError, PushProvider},
-    Clock,
-};
+use sovra_ports::{server::PushProvider, Clock};
 use sovra_protocol::DeviceId;
 
 pub enum Dispatch {
@@ -25,7 +22,7 @@ impl Wake {
         &self,
         clock: &dyn Clock,
         provider: &dyn PushProvider,
-    ) -> Result<Dispatch, PortError> {
+    ) -> Result<Dispatch, u64> {
         if !(self.reminder_due || self.pending && !self.online) {
             return Ok(Dispatch::Idle);
         }
@@ -35,7 +32,7 @@ impl Wake {
         {
             return Ok(Dispatch::Coalesced);
         }
-        provider.wake(self.device)?;
+        provider.wake_with_retry(self.device, clock.now_unix())?;
         Ok(Dispatch::Sent)
     }
 }

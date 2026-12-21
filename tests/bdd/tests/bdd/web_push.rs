@@ -162,3 +162,18 @@ fn once(w: &mut PushWorld) {
 fn twice(w: &mut PushWorld) {
     assert_eq!(w.recorder.0.load(Ordering::Relaxed), 2);
 }
+
+#[when("裝置取回到期提醒")]
+fn fetch(w: &mut PushWorld) {
+    let reminder = w.store.fetch(DEVICE).unwrap().unwrap();
+    assert_eq!(reminder.ciphertext, vec![0; 32]);
+}
+
+#[then("提醒在確認前可重取，確認後才移除")]
+fn confirm(w: &mut PushWorld) {
+    let reminder = w.store.fetch(DEVICE).unwrap().unwrap();
+    w.store.ack(DeviceId(2), reminder.id).unwrap();
+    assert_eq!(w.store.fetch(DEVICE).unwrap(), Some(reminder.clone()));
+    w.store.ack(DEVICE, reminder.id).unwrap();
+    assert_eq!(w.store.fetch(DEVICE).unwrap(), None);
+}

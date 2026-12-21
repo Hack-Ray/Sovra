@@ -64,11 +64,23 @@ pub enum PushCommand {
     Subscribe(String),
     Unsubscribe,
     Schedule { at: u64, ciphertext: Vec<u8> },
+    FetchReminder,
+    AckReminder(u64),
 }
 
 redacted_debug!(PushCommand);
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct PushReminder {
+    pub id: u64,
+    pub ciphertext: Vec<u8>,
+}
+
+redacted_debug!(PushReminder);
+
 pub trait PushSettings: Send + Sync {
+    fn fetch(&self, device: DeviceId) -> Result<Option<PushReminder>, Refusal>;
+    fn ack(&self, device: DeviceId, id: u64) -> Result<(), Refusal>;
     fn apply(&self, device: DeviceId, command: PushCommand) -> Result<(), Refusal>;
 }
 
@@ -84,6 +96,7 @@ pub enum Frame {
     },
     Push(PushCommand),
     PushSaved,
+    PushReminder(Option<PushReminder>),
     /// Device -> server: send an application envelope.
     Send(Envelope),
     /// Device -> server: send a commit with its plaintext membership header.
@@ -194,6 +207,10 @@ pub trait ColdStorage: Send + Sync {
 pub trait PushProvider: Send + Sync {
     /// Must not carry any payload that identifies content or sender.
     fn wake(&self, device: DeviceId) -> Result<(), PortError>;
+
+    fn wake_with_retry(&self, device: DeviceId, _now: u64) -> Result<(), u64> {
+        self.wake(device).map_err(|_| 0)
+    }
 }
 
 /// Lease for one task, granted to one executor at a time (docs/adr/0007).

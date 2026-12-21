@@ -6,7 +6,8 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sovra_ports::server::{
-    ChallengeNonce, DeviceSignature, Frame, PushCommand, Refusal, SendRejection, SessionToken,
+    ChallengeNonce, DeviceSignature, Frame, PushCommand, PushReminder, Refusal, SendRejection,
+    SessionToken,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use uuid::Uuid;
@@ -116,6 +117,14 @@ enum Wire {
         ciphertext: Vec<u8>,
     },
     PushSaved,
+    FetchReminder,
+    AckReminder {
+        id: Decimal,
+    },
+    PushReminder {
+        id: Option<Decimal>,
+        ciphertext: Option<Vec<u8>>,
+    },
     Ready,
     Accepted {
         id: Uuid,
@@ -225,6 +234,12 @@ impl From<&Frame> for Wire {
                 ciphertext: ciphertext.clone(),
             },
             Frame::PushSaved => Self::PushSaved,
+            Frame::Push(PushCommand::FetchReminder) => Self::FetchReminder,
+            Frame::Push(PushCommand::AckReminder(id)) => Self::AckReminder { id: Decimal(*id) },
+            Frame::PushReminder(reminder) => Self::PushReminder {
+                id: reminder.as_ref().map(|value| Decimal(value.id)),
+                ciphertext: reminder.as_ref().map(|value| value.ciphertext.clone()),
+            },
             Frame::Ready => Self::Ready,
             Frame::Accepted { id, seq } => Self::Accepted {
                 id: uuid(id.0),
@@ -313,6 +328,16 @@ impl TryFrom<Wire> for Frame {
                 ciphertext,
             }),
             Wire::PushSaved => Self::PushSaved,
+            Wire::FetchReminder => Self::Push(PushCommand::FetchReminder),
+            Wire::AckReminder { id } => Self::Push(PushCommand::AckReminder(id.0)),
+            Wire::PushReminder { id, ciphertext } => Self::PushReminder(match (id, ciphertext) {
+                (Some(id), Some(ciphertext)) => Some(PushReminder {
+                    id: id.0,
+                    ciphertext,
+                }),
+                (None, None) => None,
+                _ => return Err(DecodeError),
+            }),
             Wire::Ready => Self::Ready,
             Wire::Accepted { id, seq } => Self::Accepted {
                 id: MessageId(id.as_u128()),

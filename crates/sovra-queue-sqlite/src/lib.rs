@@ -430,6 +430,17 @@ impl Queue for SqliteQueue {
             [device],
         )
         .map_err(io_error)?;
+        let has_push: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='push_subscription' AND type='table')",
+            [],
+            |row| row.get(0),
+        ).map_err(io_error)?;
+        if has_push {
+            tx.execute("DELETE FROM push_subscription WHERE device=?1", [device])
+                .map_err(io_error)?;
+            tx.execute("DELETE FROM push_reminder WHERE device=?1", [device])
+                .map_err(io_error)?;
+        }
         let groups: Vec<[u8; 16]> = {
             let mut delete = tx
                 .prepare("DELETE FROM queue_members WHERE device_id = ?1 RETURNING group_id")
