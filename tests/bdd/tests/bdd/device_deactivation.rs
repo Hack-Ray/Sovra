@@ -3,11 +3,12 @@
 //! each on its own connections, and one fake clock.
 
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -22,7 +23,10 @@ use sovra_directory::{
 use sovra_directory_sqlite::{DeviceHooks, KnownDevice, SqliteDirectory};
 use sovra_gateway::{connect_message, Account, Gateway, Limits, SessionId};
 use sovra_ports::{
-    server::{DeviceSignature, Frame, Notice, Refusal, SessionToken},
+    server::{
+        DeviceSignature, Frame, Notice, PortError, PushCommand, PushProvider, PushSettings,
+        Refusal, SessionToken,
+    },
     Clock,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
@@ -30,7 +34,7 @@ use sovra_queue::Queue;
 use sovra_queue_sqlite::SqliteQueue;
 use sovra_sequencer::{CommitError, MembershipLimits, Sequencer};
 use sovra_sequencer_sqlite::SqliteSequencer;
-use sovra_server::{gateway::directory::DirectoryDevices, lifecycle, registry};
+use sovra_server::{gateway::directory::DirectoryDevices, lifecycle, push::Store, registry};
 
 use crate::gateway::doubles::{FakeAccounts, TestOutbox};
 
@@ -42,6 +46,16 @@ struct SharedClock(Arc<AtomicU64>);
 impl Clock for SharedClock {
     fn now_unix(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Default)]
+struct WakeLog(Mutex<Vec<DeviceId>>);
+
+impl PushProvider for WakeLog {
+    fn wake(&self, device: DeviceId) -> Result<(), PortError> {
+        self.0.lock().unwrap().push(device);
+        Ok(())
     }
 }
 
@@ -64,6 +78,7 @@ pub struct DeactivationWorld {
     messages: HashMap<MessageId, String>,
     committed: Option<bool>,
     directory_result: Option<Result<(), DirectoryError>>,
+    wakes: WakeLog,
 }
 
 impl std::fmt::Debug for DeactivationWorld {
@@ -136,6 +151,7 @@ impl DeactivationWorld {
                 include_str!(
                     "../../../../crates/sovra-server/migrations/queue/004_cold_binding.sql"
                 ),
+                include_str!("../../../../crates/sovra-server/migrations/queue/005_push.sql"),
             ))
             .unwrap();
         Self {
@@ -149,6 +165,7 @@ impl DeactivationWorld {
             messages: HashMap::new(),
             committed: None,
             directory_result: None,
+            wakes: WakeLog::default(),
         }
     }
 
@@ -394,6 +411,30 @@ impl DeactivationWorld {
         let _ = registry::apply_queue_revocations(&self.metadata(), &mut queue);
         let _ = lifecycle::release_cleared_backlogs(&mut directory, &mut queue);
         assert!(self.core().refresh());
+    }
+
+    /// One pass of the push worker, asking the gateway who may be woken.
+    fn push(&mut self) {
+        let store = Store::new(self.queue_db());
+        self.core();
+        let core = RefCell::new(self.core.as_mut().unwrap());
+        store
+            .tick(&self.clock, &self.wakes, |device| {
+                core.borrow_mut().push_online(device).ok()
+            })
+            .unwrap();
+    }
+
+    /// Push subscriptions and reminders stored for a device.
+    fn push_rows(&self, alias: &str) -> (usize, usize) {
+        self.queue_db()
+            .query_row(
+                "SELECT (SELECT count(*) FROM push_subscription WHERE device = ?1),
+                        (SELECT count(*) FROM push_reminder WHERE device = ?1)",
+                [device_id(alias).0.to_be_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
     }
 
     fn advance(&self, days: u64) {
@@ -862,4 +903,39 @@ fn one_left(world: &mut DeactivationWorld, persona: String) {
         .filter(|(device, owner)| *owner == persona && world.is_active(device))
         .count();
     assert_eq!(active, 1);
+}
+
+#[given(regex = r#"^"(\w+)" 已訂閱推播，並排定 (\d+) 天後的加密提醒$"#)]
+fn subscribed(world: &mut DeactivationWorld, alias: String, days: u64) {
+    let store = Store::new(world.queue_db());
+    let endpoint = format!("https://fcm.googleapis.com/send/{alias}");
+    let schedule = PushCommand::Schedule {
+        at: world.clock.now_unix() + days * DAY_SECS,
+        ciphertext: vec![0; 32],
+    };
+    for command in [PushCommand::Subscribe(endpoint), schedule] {
+        store.apply(device_id(&alias), command).unwrap();
+    }
+}
+
+/// Passes are 10 seconds apart, so coalescing hides no repeated wake.
+#[when(regex = r"^推播工作每 10 秒執行一次，共 (\d+) 次$")]
+fn push_passes(world: &mut DeactivationWorld, passes: usize) {
+    for _ in 0..passes {
+        world.clock.0.fetch_add(10, Ordering::SeqCst);
+        world.push();
+    }
+}
+
+#[then(regex = r#"^"(\w+)" 共被推播叫醒 (\d+) 次$"#)]
+fn woken(world: &mut DeactivationWorld, alias: String, count: usize) {
+    let wakes = world.wakes.0.lock().unwrap();
+    let woken = wakes.iter().filter(|woken| **woken == device_id(&alias));
+    assert_eq!(woken.count(), count);
+}
+
+#[then(regex = r#"^"(\w+)" 的推播訂閱與加密提醒(仍保留|已清除)$"#)]
+fn push_data(world: &mut DeactivationWorld, alias: String, state: String) {
+    let rows = if state == "仍保留" { (1, 1) } else { (0, 0) };
+    assert_eq!(world.push_rows(&alias), rows);
 }

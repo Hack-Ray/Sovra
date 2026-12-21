@@ -125,6 +125,21 @@ delay = random(0, min(60 秒, 1 秒 × 2^attempt))
 {"type":"refused","reason":"unauthorized"}
 ```
 
+## Web Push
+
+推播為選用功能，需要啟用 passkey gateway，主機須提供支援 HTTPS 的 curl 7.84 以上。設定 `SOVRA_VAPID_PRIVATE_KEY`（32 位元組 P-256 簽章私鑰）、`SOVRA_VAPID_PUBLIC_KEY`（65 位元組未壓縮公鑰），兩者皆以無填充 base64url 編碼。`SOVRA_VAPID_SUBJECT` 使用 mailto 聯絡地址。三者皆未設定時不啟用，缺漏或金鑰不符時啟動失敗。簽章金鑰只用來向推播服務驗證身分。
+
+通過裝置挑戰後，可傳送下列訊框。裝置由連線決定，設定或確認成功時收到 `push_saved`，拒絕時收到 `refused`，可繼續使用同一條連線。
+
+- `subscribe` 的 `endpoint` 會取代目前訂閱，也會把同一端點從原裝置移到目前裝置。提醒保留在原裝置。僅接受 fcm.googleapis.com、updates.push.services.mozilla.com、web.push.apple.com 的 HTTPS 網址。無需上傳瀏覽器加密金鑰。
+- `unsubscribe` 刪除本裝置的訂閱。推播服務回傳 404 或 410 也會移除失效的訂閱。
+- `schedule` 的 `at` 為 Unix 秒數的十進位字串，`ciphertext` 為用戶端加密後的位元組陣列（1 到 65,536 位元組）。同裝置、時間與密文的重送只保存一筆。
+
+- `fetch_reminder` 回 `push_reminder`，包含一筆到期提醒的十進位字串 `id` 和 `ciphertext`。沒有到期提醒時兩欄皆為 `null`。
+- `ack_reminder` 帶 `id`，用戶端保存提醒後才送出。未確認前可重取，確認只移除該裝置的該筆提醒。
+
+伺服器每秒檢查離線裝置尚待接收的訊息與到期提醒。每個裝置十秒內最多一次空白 POST，TTL 為 24 小時。時窗結束後只要還有未涵蓋的待收項目，就補送一次。失敗先退避再重試，並遵守推播服務的 `Retry-After`。裝置停用時清除該裝置的訂閱及提醒。訂閱、提醒與通知位置保存在不備份的佇列資料庫（版本 5），推播不移動訊息確認游標。
+
 ## log
 
 gateway 只記固定訊息：連線超過速率、挑戰被拒、連線通過、伺服器關閉連線。不記裝置、帳號、工作階段、挑戰、簽章或信封內容（AGENTS.md 原則 2）。

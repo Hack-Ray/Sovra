@@ -2850,9 +2850,12 @@ name = "sovra-server"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64ct",
  "ed25519-dalek",
  "futures-util",
  "hmac",
+ "httpdate",
+ "p256",
  "rusqlite",
  "same-file",
  "serde",

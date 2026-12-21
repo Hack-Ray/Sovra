@@ -4,6 +4,7 @@ mod gateway;
 mod passkey_auth;
 mod queue_sqlite;
 mod sequencer;
+mod web_push;
 
 use std::{ffi::OsStr, path::Path};
 
@@ -20,6 +21,7 @@ async fn main() {
         "queue_sqlite.feature",
         "gateway.feature",
         "device_deactivation.feature",
+        "web_push.feature",
     ] {
         assert!(features.join(file).is_file(), "missing BDD feature: {file}");
     }
@@ -77,6 +79,14 @@ async fn main() {
         result.passed_steps() > 0,
         "SQLite queue BDD executed no steps"
     );
+
+    let result = web_push::PushWorld::cucumber()
+        .fail_on_skipped()
+        .with_cli(cli::Opts::<_, _, _, cli::Empty>::default())
+        .run(features.join("web_push.feature"))
+        .await;
+    assert!(!result.execution_has_failed(), "Push BDD failed");
+    assert!(result.passed_steps() > 0, "Push BDD executed no steps");
 
     let result = gateway::GatewayWorld::cucumber()
         .fail_on_skipped()

@@ -33,7 +33,7 @@ domain 邏輯只依賴 `sovra-ports` 的 trait；具體實作是 adapter，只�
 
 | Port | 現在的 adapter | 規劃中的 adapter |
 | --- | --- | --- |
-| `Transport`／`Connection` | WebSocket | WebTransport（HTTP/3），失敗自動退回 WebSocket |
+| `Transport`／`Connection` | WebSocket | 無。WebTransport 因無法經由 Cloudflare 代理而擱置（ADR-0013） |
 | `ColdStorage` | 本機目錄（開發） | R2 |
 | `PushProvider` | Web Push（VAPID） | 原生 App 推播 |
 | `LeaseStore` | SQLite | 分片儲存 |
@@ -108,7 +108,7 @@ Web Push 只送不帶內容的叫醒訊號；service worker 連回伺服器取�
 | 密文的大小、時間、寄件裝置、群組 ID | 轉送、排序 | 送達或裝置停用為止 |
 | 每台裝置的游標與最後上線時間 | 送達、90 天規則 | 裝置存續期間 |
 | 未確認的停用提醒與清除通知（裝置、群組 ID、序號、時間） | 告知使用者 | 收件裝置確認為止 |
-| 推播訂閱、排程叫醒時間 | 推播 | 訂閱存續期間／觸發後刪除 |
+| 推播訂閱、排程叫醒時間及提醒密文 | 推播與提醒取回 | 訂閱存續期間／裝置確認提醒後刪除，裝置停用時清除兩者 |
 
 伺服器看不到：訊息與附件內容、討論串結構、結論卡、任務合約、群組角色權限、備份內容。
 

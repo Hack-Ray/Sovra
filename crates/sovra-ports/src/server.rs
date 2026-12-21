@@ -88,6 +88,32 @@ pub enum SendRejection {
     Unavailable,
 }
 
+/// Only the authenticated device can change its own push settings.
+#[derive(Clone, PartialEq, Eq)]
+pub enum PushCommand {
+    Subscribe(String),
+    Unsubscribe,
+    Schedule { at: u64, ciphertext: Vec<u8> },
+    FetchReminder,
+    AckReminder(u64),
+}
+
+redacted_debug!(PushCommand);
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct PushReminder {
+    pub id: u64,
+    pub ciphertext: Vec<u8>,
+}
+
+redacted_debug!(PushReminder);
+
+pub trait PushSettings: Send + Sync {
+    fn fetch(&self, device: DeviceId) -> Result<Option<PushReminder>, Refusal>;
+    fn ack(&self, device: DeviceId, id: u64) -> Result<(), Refusal>;
+    fn apply(&self, device: DeviceId, command: PushCommand) -> Result<(), Refusal>;
+}
+
 /// Frames exchanged with a connected device, independent of the wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
@@ -98,6 +124,9 @@ pub enum Frame {
         device: DeviceId,
         signature: DeviceSignature,
     },
+    Push(PushCommand),
+    PushSaved,
+    PushReminder(Option<PushReminder>),
     /// Device -> server: send an application envelope.
     Send(Envelope),
     /// Device -> server: send a commit with its plaintext membership header.
@@ -107,9 +136,14 @@ pub enum Frame {
         remove: Vec<DeviceId>,
     },
     /// Device -> server: deliver this group's backlog from the cursor, then live.
-    Resume { group: GroupId },
+    Resume {
+        group: GroupId,
+    },
     /// Device -> server: everything up to `upto` in a group is received.
-    Ack { group: GroupId, upto: Seq },
+    Ack {
+        group: GroupId,
+        upto: Seq,
+    },
     /// Device -> server: this notice was received and handled.
     AckNotice(Notice),
     /// Server -> device: sign this challenge with the device key.
@@ -117,14 +151,20 @@ pub enum Frame {
     /// Server -> device: the connection is bound to the device.
     Ready,
     /// Server -> device: the envelope is stored at `seq` (also for a resend).
-    Accepted { id: MessageId, seq: Seq },
+    Accepted {
+        id: MessageId,
+        seq: Seq,
+    },
     /// Server -> device: the envelope was not stored.
     Rejected {
         id: MessageId,
         reason: SendRejection,
     },
     /// Server -> device: a commit lost the epoch race; resync and retry.
-    Conflict { id: MessageId, current: Epoch },
+    Conflict {
+        id: MessageId,
+        current: Epoch,
+    },
     /// Server -> device: deliver an envelope at its log position.
     /// `epoch_bound` is the epoch the sequencer had accepted when the group
     /// log reached `seq`: the epoch after every commit at or before `seq`,
@@ -135,7 +175,9 @@ pub enum Frame {
         envelope: Envelope,
     },
     /// Server -> device: the device is not a member of this group's queue.
-    NotMember { group: GroupId },
+    NotMember {
+        group: GroupId,
+    },
     /// Server -> device: see `Notice`.
     Notice(Notice),
     /// Server -> device: the connection is closing.
@@ -167,8 +209,7 @@ pub trait Outbound: Send + 'static {
 }
 
 /// Accepts connections. Authentication happens over the connection.
-/// Adapters: WebSocket (phase 1), WebTransport over HTTP/3 (later, with
-/// WebSocket fallback).
+/// Adapters: WebSocket. WebTransport over HTTP/3 is deferred (ADR-0013).
 pub trait Transport: Send + Sync {
     type Conn: Connection;
     fn accept(&self) -> impl std::future::Future<Output = Result<Self::Conn, PortError>> + Send;
@@ -199,6 +240,10 @@ pub trait ColdStorage: Send + Sync {
 pub trait PushProvider: Send + Sync {
     /// Must not carry any payload that identifies content or sender.
     fn wake(&self, device: DeviceId) -> Result<(), PortError>;
+
+    fn wake_with_retry(&self, device: DeviceId, _now: u64) -> Result<(), u64> {
+        self.wake(device).map_err(|_| 0)
+    }
 }
 
 /// Lease for one task, granted to one executor at a time (docs/adr/0007).

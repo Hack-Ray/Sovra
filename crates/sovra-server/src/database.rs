@@ -118,6 +118,7 @@ impl Databases {
                 include_str!("../migrations/queue/002_entries.sql"),
                 include_str!("../migrations/queue/003_cold_handoff.sql"),
                 include_str!("../migrations/queue/004_cold_binding.sql"),
+                include_str!("../migrations/queue/005_push.sql"),
             ],
             Some(&binding),
         )?;
@@ -314,7 +315,7 @@ mod tests {
             pragma_i64(&meta, "user_version"),
             i64::from(sovra_server::METADATA_SCHEMA_VERSION)
         );
-        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), 5);
         assert_eq!(journal_mode(&meta), "wal");
         assert_eq!(journal_mode(&queue), "wal");
     }
@@ -348,7 +349,7 @@ mod tests {
             pragma_i64(&meta, "user_version"),
             i64::from(sovra_server::METADATA_SCHEMA_VERSION)
         );
-        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), 5);
     }
 
     #[test]
@@ -418,7 +419,7 @@ mod tests {
         assert!(Databases::open_with_r2(&meta, &queue, Some(cloud())).is_err());
         assert_eq!(pragma_i64(&queue, "user_version"), 3);
         drop(Databases::open(&meta, &queue).unwrap());
-        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), 5);
         assert!(Databases::open_with_r2(&meta, &queue, Some(cloud())).is_err());
     }
 
@@ -531,7 +532,7 @@ mod tests {
         drop(Databases::open(&meta, &queue).unwrap());
 
         let current = Connection::open(&queue).unwrap();
-        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), 5);
         let pending: (i64, String, bool) = current.query_row(
             "SELECT kind, hex(epoch), completed_at IS NULL FROM queue_message_ids WHERE seq = 1",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -571,7 +572,7 @@ mod tests {
             pragma_i64(&meta, "user_version"),
             i64::from(sovra_server::METADATA_SCHEMA_VERSION)
         );
-        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), 5);
         for (path, count) in [(&meta, 3), (&queue, 0)] {
             let objects: i64 = Connection::open(path)
                 .unwrap()
@@ -849,6 +850,32 @@ mod tests {
         ))
         .unwrap();
         old.pragma_update(None, "user_version", 7).unwrap();
+        // The queue already has push data and stays at its own version.
+        let queue_db = Connection::open(&queue).unwrap();
+        for schema in [
+            include_str!("../migrations/queue/001_init.sql"),
+            include_str!("../migrations/queue/002_entries.sql"),
+            include_str!("../migrations/queue/003_cold_handoff.sql"),
+            include_str!("../migrations/queue/004_cold_binding.sql"),
+            include_str!("../migrations/queue/005_push.sql"),
+        ] {
+            queue_db.execute_batch(schema).unwrap();
+        }
+        queue_db
+            .execute_batch(
+                "INSERT INTO queue_cold_binding (singleton, scope) VALUES (1, 'local');
+                 INSERT INTO push_subscription (device, endpoint) VALUES (zeroblob(16), 'x');",
+            )
+            .unwrap();
+        let queue_is_unchanged = || {
+            assert_eq!(pragma_i64(&queue, "user_version"), 5);
+            let subscriptions: i64 = queue_db
+                .query_row("SELECT count(*) FROM push_subscription", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(subscriptions, 1);
+        };
         // The first account has a second passkey and owns a persona with two
         // devices; one is in a group, the other awaits queue cleanup.
         old.execute_batch(
@@ -912,6 +939,7 @@ mod tests {
             .unwrap();
         assert!(Databases::open(&meta, &queue).is_err());
         assert_eq!(pragma_i64(&meta, "user_version"), 7);
+        queue_is_unchanged();
         assert_eq!(
             count(
                 "SELECT count(*) FROM sqlite_schema
@@ -925,6 +953,7 @@ mod tests {
 
         let mut db = Databases::open(&meta, &queue).unwrap();
         assert_eq!(pragma_i64(&meta, "user_version"), 9);
+        queue_is_unchanged();
         assert_eq!(contents(), before);
         assert_eq!(count("SELECT count(*) FROM pragma_foreign_key_check"), 0);
         assert_eq!(count("SELECT count(*) FROM group_departing_leaves"), 0);
