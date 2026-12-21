@@ -591,6 +591,13 @@ fn job_stalls(world: &mut DeactivationWorld, days: u64) {
     world.advance(days);
 }
 
+/// Every connection is lost and nothing runs while the clock goes on.
+#[given(regex = r"^伺服器停機 (\d+) 天後恢復$")]
+fn outage(world: &mut DeactivationWorld, days: u64) {
+    restart(world);
+    world.advance(days);
+}
+
 #[when("背景工作執行一次")]
 fn run_job(world: &mut DeactivationWorld) {
     world.job();

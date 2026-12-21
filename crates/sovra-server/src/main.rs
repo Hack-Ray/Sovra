@@ -27,7 +27,8 @@ use tokio::net::TcpListener;
 const GATEWAY_BACKLOG: usize = 64;
 
 /// The inactivity review runs hourly. The first one waits, so that devices
-/// can reconnect after an outage before it counts them as away.
+/// can reconnect after an outage. This may be their only grace period: time
+/// the server was down counts as absence and toward the final reminder's day.
 const REVIEW_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const FIRST_REVIEW: Duration = Duration::from_secs(10 * 60);
 

@@ -48,8 +48,9 @@ pub enum Decision {
 /// Review all active devices of one persona.
 ///
 /// Skipped reminder days collapse into the latest one. A device expires only
-/// when the final reminder is also a full day old, so a review that was
-/// paused, or a server that was down, still gives notice and time to return.
+/// when the final reminder is also a full day old. That day is wall-clock
+/// time: a device first reminded after an outage still has a day to return,
+/// but an outage that starts after the final reminder uses the day up.
 pub fn review(devices: &[Activity], now: u64) -> Vec<Decision> {
     let mut decisions = Vec::new();
     let mut expired = Vec::new();
