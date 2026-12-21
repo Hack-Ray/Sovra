@@ -10,6 +10,8 @@
 //! latest directory state. A revoked device gets no further deliveries and
 //! cannot move a cursor, even before the queue cleanup has run (ADR-0002).
 
+pub mod push;
+
 use std::collections::{HashMap, VecDeque};
 
 use ed25519_dalek::{Signature, VerifyingKey};

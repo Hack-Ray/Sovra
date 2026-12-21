@@ -94,6 +94,7 @@ impl Databases {
                 include_str!("../migrations/queue/002_entries.sql"),
                 include_str!("../migrations/queue/003_cold_handoff.sql"),
                 include_str!("../migrations/queue/004_cold_binding.sql"),
+                include_str!("../migrations/queue/005_push.sql"),
             ],
             Some(&binding),
         )?;
@@ -288,7 +289,7 @@ mod tests {
             pragma_i64(&meta, "user_version"),
             i64::from(sovra_server::METADATA_SCHEMA_VERSION)
         );
-        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), 5);
         assert_eq!(journal_mode(&meta), "wal");
         assert_eq!(journal_mode(&queue), "wal");
     }
@@ -322,7 +323,7 @@ mod tests {
             pragma_i64(&meta, "user_version"),
             i64::from(sovra_server::METADATA_SCHEMA_VERSION)
         );
-        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), 5);
     }
 
     #[test]
@@ -392,7 +393,7 @@ mod tests {
         assert!(Databases::open_with_r2(&meta, &queue, Some(cloud())).is_err());
         assert_eq!(pragma_i64(&queue, "user_version"), 3);
         drop(Databases::open(&meta, &queue).unwrap());
-        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), 5);
         assert!(Databases::open_with_r2(&meta, &queue, Some(cloud())).is_err());
     }
 
@@ -505,7 +506,7 @@ mod tests {
         drop(Databases::open(&meta, &queue).unwrap());
 
         let current = Connection::open(&queue).unwrap();
-        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), 5);
         let pending: (i64, String, bool) = current.query_row(
             "SELECT kind, hex(epoch), completed_at IS NULL FROM queue_message_ids WHERE seq = 1",
             [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -545,7 +546,7 @@ mod tests {
             pragma_i64(&meta, "user_version"),
             i64::from(sovra_server::METADATA_SCHEMA_VERSION)
         );
-        assert_eq!(pragma_i64(&queue, "user_version"), 4);
+        assert_eq!(pragma_i64(&queue, "user_version"), 5);
         for (path, count) in [(&meta, 3), (&queue, 0)] {
             let objects: i64 = Connection::open(path)
                 .unwrap()

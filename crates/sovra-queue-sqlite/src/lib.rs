@@ -99,7 +99,7 @@ impl SqliteQueue {
         let version: i32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(io_error)?;
-        if !matches!(version, 3 | 4) {
+        if !matches!(version, 3..=5) {
             return Err(QueueError::InvalidDatabaseVersion);
         }
         if cold_storage.is_none() && cold::has_storage_state(&connection)? {
