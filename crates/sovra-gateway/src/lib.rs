@@ -10,11 +10,14 @@
 //! latest directory state. A revoked device gets no further deliveries and
 //! cannot move a cursor, even before the queue cleanup has run (ADR-0002).
 
+pub mod push;
+
 use std::collections::{HashMap, VecDeque};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use sovra_ports::server::{
-    ChallengeNonce, DeviceSignature, Frame, Refusal, SendRejection, SessionToken,
+    ChallengeNonce, DeviceSignature, Frame, PushCommand, PushSettings, Refusal, SendRejection,
+    SessionToken,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use sovra_queue::{AppendError, Queue, QueueError};
@@ -202,6 +205,7 @@ impl Unstored {
 }
 
 pub struct Gateway<Q, S, D, A, O> {
+    push: Option<Box<dyn PushSettings>>,
     queue: Q,
     sequencer: S,
     devices: D,
@@ -224,6 +228,7 @@ where
 {
     pub fn new(queue: Q, sequencer: S, devices: D, accounts: A, limits: Limits) -> Self {
         Self {
+            push: None,
             queue,
             sequencer,
             devices,
@@ -235,6 +240,16 @@ where
             next_session: 0,
             admitted: (0, 0),
         }
+    }
+
+    pub fn set_push_settings(&mut self, settings: Box<dyn PushSettings>) {
+        self.push = Some(settings);
+    }
+
+    /// A revoked device must never be treated as an offline recipient.
+    pub fn push_online(&mut self, device: DeviceId) -> Result<bool, Refusal> {
+        self.check(device)?;
+        Ok(self.sessions.contains_key(&device))
     }
 
     pub fn limits(&self) -> Limits {
@@ -383,6 +398,21 @@ where
             return self.close(device, refusal);
         }
         match frame {
+            Frame::Push(command) => {
+                let result =
+                    self.push.as_ref().ok_or(Refusal::Unavailable).and_then(
+                        |settings| match command {
+                            PushCommand::FetchReminder => {
+                                settings.fetch(device).map(Frame::PushReminder)
+                            }
+                            PushCommand::AckReminder(id) => {
+                                settings.ack(device, id).map(|()| Frame::PushSaved)
+                            }
+                            _ => settings.apply(device, command).map(|()| Frame::PushSaved),
+                        },
+                    );
+                self.reply(device, result.unwrap_or_else(Frame::Refused))
+            }
             Frame::Send(envelope) => self.send(device, envelope),
             Frame::Commit {
                 envelope,
