@@ -133,8 +133,7 @@ pub trait Outbound: Send + 'static {
 }
 
 /// Accepts connections. Authentication happens over the connection.
-/// Adapters: WebSocket (phase 1), WebTransport over HTTP/3 (later, with
-/// WebSocket fallback).
+/// Adapters: WebSocket. WebTransport over HTTP/3 is deferred (ADR-0013).
 pub trait Transport: Send + Sync {
     type Conn: Connection;
     fn accept(&self) -> impl std::future::Future<Output = Result<Self::Conn, PortError>> + Send;

@@ -33,7 +33,7 @@ domain 邏輯只依賴 `sovra-ports` 的 trait；具體實作是 adapter，只�
 
 | Port | 現在的 adapter | 規劃中的 adapter |
 | --- | --- | --- |
-| `Transport`／`Connection` | WebSocket | WebTransport（HTTP/3），失敗自動退回 WebSocket |
+| `Transport`／`Connection` | WebSocket | 無。WebTransport 因無法經由 Cloudflare 代理而擱置（ADR-0013） |
 | `ColdStorage` | 本機目錄（開發） | R2 |
 | `PushProvider` | Web Push（VAPID） | 原生 App 推播 |
 | `LeaseStore` | SQLite | 分片儲存 |
