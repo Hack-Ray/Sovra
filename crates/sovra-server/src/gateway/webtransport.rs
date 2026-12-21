@@ -378,11 +378,19 @@ mod tests {
             ciphertext: Vec::new(),
         };
         let overhead = wire::encode(&Frame::Send(envelope.clone())).len();
-        envelope.ciphertext = vec![0; (MAX_MESSAGE_BYTES - overhead) / 2];
+        envelope.ciphertext = vec![0; (MAX_MESSAGE_BYTES - overhead).div_ceil(2)];
         let sent = wire::encode(&Frame::Send(envelope.clone()));
         assert!(sent.len() <= MAX_MESSAGE_BYTES && sent.len() >= MAX_MESSAGE_BYTES - 1);
-        send.send(axum::body::Bytes::from(sent)).await.unwrap();
-        assert!(matches!(input.recv().await.unwrap(), Some(Frame::Send(_))));
+        let (_, received) = tokio::try_join!(
+            async {
+                send.send(axum::body::Bytes::from(sent))
+                    .await
+                    .map_err(|_| closed())
+            },
+            input.recv(),
+        )
+        .unwrap();
+        assert!(matches!(received, Some(Frame::Send(_))));
         let delivery = Frame::Deliver {
             seq: Seq(u64::MAX),
             epoch_bound: Epoch(u64::MAX),
