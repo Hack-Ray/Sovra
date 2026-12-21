@@ -14,7 +14,7 @@ use sovra_server::{
     auth,
     gateway::{
         directory::{DirectoryDevices, PasskeyAccounts},
-        websocket, Driver, Settings,
+        websocket, webtransport, Driver, Settings,
     },
 };
 use tokio::net::TcpListener;
@@ -65,6 +65,33 @@ async fn main() -> ExitCode {
     }
 }
 
+fn webtransport_listener() -> Result<Option<webtransport::WebTransport>, &'static str> {
+    use quinn::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+
+    let Some(addr) = env::var_os("SOVRA_WEBTRANSPORT_ADDR") else {
+        return Ok(None);
+    };
+    let addr = addr
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or("WebTransport address")?;
+    let certs = CertificateDer::pem_file_iter(db_path("SOVRA_WEBTRANSPORT_CERT")?)
+        .map_err(|_| "WebTransport certificate file")?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "WebTransport certificate")?;
+    let key = PrivateKeyDer::from_pem_file(db_path("SOVRA_WEBTRANSPORT_KEY")?)
+        .map_err(|_| "WebTransport TLS key")?;
+    let origin = env::var("SOVRA_WEBAUTHN_ORIGIN").map_err(|_| "WebTransport origin")?;
+    webtransport::bind(
+        addr,
+        certs,
+        key,
+        origin.trim_end_matches('/').to_owned(),
+        GATEWAY_BACKLOG,
+    )
+    .map(Some)
+}
+
 async fn run() -> Result<(), &'static str> {
     let config = Config::from_env()?;
     let listener = TcpListener::bind(config.listen)
@@ -94,10 +121,18 @@ async fn run() -> Result<(), &'static str> {
                 Settings::default(),
             );
             let (socket, transport) = websocket::websocket(GATEWAY_BACKLOG);
-            (
-                router.merge(auth).merge(socket),
-                Some(driver.serve(transport)),
-            )
+            let quic = webtransport_listener()?;
+            let serve = async move {
+                if let Some(quic) = quic {
+                    tokio::select! {
+                        error = driver.clone().serve(quic) => error,
+                        error = driver.serve(transport) => error,
+                    }
+                } else {
+                    driver.serve(transport).await
+                }
+            };
+            (router.merge(auth).merge(socket), Some(serve))
         }
         None => (router, None),
     };

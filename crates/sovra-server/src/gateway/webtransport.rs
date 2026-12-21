@@ -26,6 +26,7 @@ use wtransport_proto::{
 use super::{websocket::MAX_MESSAGE_BYTES, wire};
 
 pub struct WebTransport {
+    pub local_addr: SocketAddr,
     ready: Mutex<mpsc::Receiver<Session>>,
     listener: tokio::task::JoinHandle<()>,
 }
@@ -56,12 +57,18 @@ pub fn bind(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|_| "WebTransport QUIC")?;
     let endpoint = Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), addr)
         .map_err(|_| "WebTransport listener")?;
-    Ok(listen(endpoint, origin, backlog))
+    let local_addr = endpoint.local_addr().map_err(|_| "WebTransport address")?;
+    Ok(listen(endpoint, local_addr, origin, backlog))
 }
 
 // The driver may cancel accept() on every sweep. Keep handshakes in separate
 // tasks and count in-flight and completed ones against the same backlog.
-fn listen(endpoint: Endpoint, origin: String, backlog: usize) -> WebTransport {
+fn listen(
+    endpoint: Endpoint,
+    local_addr: SocketAddr,
+    origin: String,
+    backlog: usize,
+) -> WebTransport {
     let (tx, ready) = mpsc::channel(backlog);
     let listener = tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
@@ -80,6 +87,7 @@ fn listen(endpoint: Endpoint, origin: String, backlog: usize) -> WebTransport {
         }
     });
     WebTransport {
+        local_addr,
         ready: Mutex::new(ready),
         listener,
     }
@@ -231,6 +239,96 @@ impl Outbound for Writer {
         let mut send = self.frames.into_inner();
         if send.finish().is_ok() {
             let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quinn::crypto::rustls::QuicClientConfig;
+
+    #[tokio::test]
+    async fn both_tokens_exchange_frames_across_udp_rebinding() {
+        for token in ["webtransport", "webtransport-h3"] {
+            tokio::time::timeout(Duration::from_secs(5), exchange(token))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn exchange(token: &str) {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = identity.cert.der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let server = bind(
+            addr,
+            vec![cert.clone()],
+            key.into(),
+            "https://localhost".into(),
+            2,
+        )
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        tls.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
+        let mut client = Endpoint::client(addr).unwrap();
+        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+            QuicClientConfig::try_from(tls).unwrap(),
+        )));
+        let conn = client
+            .connect(server.local_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut req, mut res) = conn.open_bi().await.unwrap();
+        let fields: Headers = [
+            (":method", "CONNECT"),
+            (":scheme", "https"),
+            (":authority", "localhost"),
+            (":protocol", token),
+            (":path", "/gateway"),
+            ("origin", "https://localhost"),
+        ]
+        .into_iter()
+        .collect();
+        let mut bytes = Vec::new();
+        fields.generate_frame().write(&mut bytes).unwrap();
+        req.write_all(&bytes).await.unwrap();
+        assert_eq!(headers(&mut res).await.unwrap().get(":status"), Some("200"));
+        let (mut input, mut output) = server.accept().await.unwrap().split();
+        let (send, mut recv) = conn.accept_bi().await.unwrap();
+        assert_eq!(varint(&mut recv).await, Some(0x41));
+        assert_eq!(varint(&mut recv).await, Some(u64::from(req.id())));
+        let mut send = FramedWrite::new(send, LengthDelimitedCodec::new());
+        let mut recv = FramedRead::new(recv, LengthDelimitedCodec::new());
+        for n in 1..=2 {
+            if n == 2 {
+                client
+                    .rebind(std::net::UdpSocket::bind(addr).unwrap())
+                    .unwrap();
+            }
+            let frame = Frame::Resume {
+                group: sovra_protocol::GroupId(n),
+            };
+            send.send(axum::body::Bytes::from(wire::encode(&frame)))
+                .await
+                .unwrap();
+            assert_eq!(input.recv().await.unwrap(), Some(frame));
+            output.send(Frame::Ready).await.unwrap();
+            let bytes = recv.next().await.unwrap().unwrap();
+            assert_eq!(
+                wire::decode(std::str::from_utf8(&bytes).unwrap()).unwrap(),
+                Frame::Ready
+            );
         }
     }
 }
