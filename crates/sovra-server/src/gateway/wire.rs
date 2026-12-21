@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sovra_ports::server::{
-    ChallengeNonce, DeviceSignature, Frame, Refusal, SendRejection, SessionToken,
+    ChallengeNonce, DeviceSignature, Frame, PushCommand, Refusal, SendRejection, SessionToken,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use uuid::Uuid;
@@ -107,6 +107,15 @@ enum Wire {
     Challenge {
         nonce: Vec<u8>,
     },
+    Subscribe {
+        endpoint: String,
+    },
+    Unsubscribe,
+    Schedule {
+        at: Decimal,
+        ciphertext: Vec<u8>,
+    },
+    PushSaved,
     Ready,
     Accepted {
         id: Uuid,
@@ -207,6 +216,15 @@ impl From<&Frame> for Wire {
             Frame::Challenge(nonce) => Self::Challenge {
                 nonce: nonce.0.to_vec(),
             },
+            Frame::Push(PushCommand::Subscribe(endpoint)) => Self::Subscribe {
+                endpoint: endpoint.clone(),
+            },
+            Frame::Push(PushCommand::Unsubscribe) => Self::Unsubscribe,
+            Frame::Push(PushCommand::Schedule { at, ciphertext }) => Self::Schedule {
+                at: Decimal(*at),
+                ciphertext: ciphertext.clone(),
+            },
+            Frame::PushSaved => Self::PushSaved,
             Frame::Ready => Self::Ready,
             Frame::Accepted { id, seq } => Self::Accepted {
                 id: uuid(id.0),
@@ -288,6 +306,13 @@ impl TryFrom<Wire> for Frame {
             Wire::Challenge { nonce } => {
                 Self::Challenge(ChallengeNonce(nonce.try_into().map_err(|_| DecodeError)?))
             }
+            Wire::Subscribe { endpoint } => Self::Push(PushCommand::Subscribe(endpoint)),
+            Wire::Unsubscribe => Self::Push(PushCommand::Unsubscribe),
+            Wire::Schedule { at, ciphertext } => Self::Push(PushCommand::Schedule {
+                at: at.0,
+                ciphertext,
+            }),
+            Wire::PushSaved => Self::PushSaved,
             Wire::Ready => Self::Ready,
             Wire::Accepted { id, seq } => Self::Accepted {
                 id: MessageId(id.as_u128()),
@@ -361,6 +386,13 @@ mod tests {
             },
             Frame::Challenge(ChallengeNonce([1; 32])),
             Frame::Refused(Refusal::Busy),
+            Frame::Push(PushCommand::Subscribe(String::new())),
+            Frame::Push(PushCommand::Unsubscribe),
+            Frame::Push(PushCommand::Schedule {
+                at: 42,
+                ciphertext: vec![0; 16],
+            }),
+            Frame::PushSaved,
             Frame::Ready,
         ];
         for frame in frames {
