@@ -50,7 +50,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace -- -D warnings
 ```
 
-`cargo test --workspace` 會執行 Rust 測試與 BDD。只跑 BDD 時，使用 `cargo test -p sovra-bdd --test bdd --locked`。CI 會將 BDD 結果列為獨立步驟。Runner 目前執行 sequencer 的情境，並列出以 `@pending` 標記的離線佇列情境。Pending 情境不列入通過數。移除 `@pending` 時，須一併補齊對應步驟定義。
+`cargo test --workspace` 會執行 Rust 測試與 BDD。只跑 BDD 時，使用 `cargo test -p sovra-bdd --test bdd --locked`。CI 會將 BDD 結果列為獨立步驟。Runner 會列出 sequencer、離線佇列與裝置目錄中以 `@pending` 標記的情境，其餘都會執行。Pending 情境不列入通過數。移除 `@pending` 時，須一併補齊對應步驟定義。
 
 `features/ci.feature` 與 `features/server_startup.feature` 保留為驗收規格。這兩個檔案尚未接入 BDD runner。新增可執行的 feature 時，在 `tests/bdd/tests/bdd/main.rs` 登錄檔名，並補齊步驟定義。
 

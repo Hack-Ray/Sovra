@@ -8,7 +8,7 @@ use sovra_directory_sqlite::SqliteDirectory;
 use sovra_queue_sqlite::SqliteQueue;
 use sovra_sequencer::MembershipLimits;
 use sovra_sequencer_sqlite::SqliteSequencer;
-use sovra_server::registry;
+use sovra_server::{gateway::directory::DirectoryDevices, lifecycle, registry};
 
 use crate::r2::R2Config;
 
@@ -20,7 +20,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct Databases {
     metadata_path: PathBuf,
-    _directory: SqliteDirectory,
+    directory: SqliteDirectory,
     _sequencer: SqliteSequencer,
     queue_revocations: Connection,
     queue: SqliteQueue,
@@ -33,9 +33,30 @@ impl Databases {
         &self.metadata_path
     }
 
+    /// Apply the 90-day rule. `maintain_queue` then releases the queue data.
+    pub fn review_devices(&mut self) {
+        match lifecycle::review_devices(&mut self.directory, &self.queue) {
+            Ok(review) => {
+                tracing::info!(
+                    reminded = review.reminded,
+                    deactivated = review.deactivated,
+                    cleared = review.clear.len(),
+                    "device activity reviewed"
+                );
+                if review.failed > 0 {
+                    tracing::warn!(failed = review.failed, "device activity review incomplete");
+                }
+            }
+            Err(_) => tracing::warn!("device activity review failed"),
+        }
+    }
+
     pub fn maintain_queue(&mut self) {
         if registry::apply_queue_revocations(&self.queue_revocations, &mut self.queue).is_err() {
             tracing::warn!("queue revocation cleanup failed");
+        }
+        if lifecycle::release_cleared_backlogs(&mut self.directory, &mut self.queue).is_err() {
+            tracing::warn!("queue backlog release failed");
         }
         if self.queue.expire_dedup().is_err() {
             tracing::warn!("queue dedup maintenance failed");
@@ -80,6 +101,8 @@ impl Databases {
                 sovra_directory_sqlite::SCHEMA,
                 include_str!("../migrations/metadata/005_passkeys.sql"),
                 registry::QUEUE_REVOCATIONS_SCHEMA,
+                sovra_sequencer_sqlite::DEPARTING_SCHEMA,
+                sovra_directory_sqlite::ACTIVITY_SCHEMA,
             ],
             None,
         )?;
@@ -100,7 +123,7 @@ impl Databases {
         let queue = open_queue(queue, &queue_path, r2.clone())?;
 
         Ok(Self {
-            _directory: registry::open_directory(Connection::open(&metadata_path)?)
+            directory: registry::open_directory(Connection::open(&metadata_path)?)
                 .map_err(|_| io::Error::other("initialize device directory"))?,
             queue_revocations: Connection::open(&metadata_path)?,
             metadata_path,
@@ -116,19 +139,21 @@ impl Databases {
     /// uploads do not hold up deliveries.
     pub fn gateway_backend(
         &self,
-    ) -> Result<(SqliteQueue, SqliteSequencer, SqliteDirectory), Box<dyn std::error::Error>> {
+    ) -> Result<(SqliteQueue, SqliteSequencer, DirectoryDevices), Box<dyn std::error::Error>> {
         let queue = Connection::open(&self.queue_path)?;
         queue.busy_timeout(BUSY_TIMEOUT)?;
-        let metadata = Connection::open(&self.metadata_path)?;
-        metadata.busy_timeout(BUSY_TIMEOUT)?;
-        let directory = Connection::open(&self.metadata_path)?;
-        directory.busy_timeout(BUSY_TIMEOUT)?;
+        let metadata = || -> rusqlite::Result<Connection> {
+            let connection = Connection::open(&self.metadata_path)?;
+            connection.busy_timeout(BUSY_TIMEOUT)?;
+            Ok(connection)
+        };
+        let directory = registry::open_directory(metadata()?)
+            .map_err(|_| io::Error::other("initialize device directory"))?;
         Ok((
             open_queue(queue, &self.queue_path, self.r2.clone())?,
-            SqliteSequencer::new(metadata, MembershipLimits::default())
+            SqliteSequencer::new(metadata()?, MembershipLimits::default())
                 .map_err(|_| io::Error::other("initialize sequencer"))?,
-            registry::open_directory(directory)
-                .map_err(|_| io::Error::other("initialize device directory"))?,
+            DirectoryDevices::new(directory, metadata()?),
         ))
     }
 }
@@ -678,7 +703,10 @@ mod tests {
 
         drop(Databases::open(&meta, &queue).unwrap());
 
-        assert_eq!(pragma_i64(&meta, "user_version"), 6);
+        assert_eq!(
+            pragma_i64(&meta, "user_version"),
+            i64::from(sovra_server::METADATA_SCHEMA_VERSION)
+        );
         assert_eq!(pragma_i64(&queue, "user_version"), queue_version);
         let current = Connection::open(&meta).unwrap();
         let credential: Vec<u8> = current
@@ -695,6 +723,45 @@ mod tests {
             })
             .unwrap();
         assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn devices_from_before_the_upgrade_start_counting_at_the_first_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("metadata.db");
+        let queue = dir.path().join("queue.db");
+        let old = Connection::open(&meta).unwrap();
+        for schema in [
+            include_str!("../migrations/metadata/001_init.sql"),
+            sovra_sequencer_sqlite::SCHEMA,
+            sovra_sequencer_sqlite::REGISTRY_SCHEMA,
+            sovra_directory_sqlite::SCHEMA,
+            include_str!("../migrations/metadata/005_passkeys.sql"),
+            registry::QUEUE_REVOCATIONS_SCHEMA,
+        ] {
+            old.execute_batch(schema).unwrap();
+        }
+        old.pragma_update(None, "user_version", 6).unwrap();
+        old.execute_batch(
+            "INSERT INTO directory_personas VALUES (randomblob(16), randomblob(16));
+             INSERT INTO directory_device_ids
+                 SELECT randomblob(16), persona_id FROM directory_personas;",
+        )
+        .unwrap();
+        drop(old);
+
+        let mut db = Databases::open(&meta, &queue).unwrap();
+        db.review_devices();
+        let fresh: bool = Connection::open(&meta)
+            .unwrap()
+            .query_row(
+                "SELECT state = 'active' AND last_seen_at >= unixepoch() - 60
+                 FROM device_activity",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(fresh);
     }
 
     #[test]

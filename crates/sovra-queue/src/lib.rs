@@ -10,12 +10,6 @@
 
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 
-/// Days without contact after which a device is deactivated.
-pub const DEACTIVATE_AFTER_DAYS: u32 = 90;
-
-/// Days before deactivation at which other devices are reminded.
-pub const REMINDER_DAYS: [u32; 3] = [60, 80, 89];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueError {
     NotAMember,
@@ -86,6 +80,17 @@ impl Recorded {
     }
 }
 
+/// What waits for one device in one group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backlog {
+    pub group: GroupId,
+    /// The group head when the backlog was read.
+    pub upto: Seq,
+    /// A commit is waiting. Without it the device falls behind the group's
+    /// epoch and has to rejoin.
+    pub handshake: bool,
+}
+
 /// Storage-agnostic queue. The caller only registers authenticated, approved
 /// membership changes. New devices begin at the head and receive later entries.
 pub trait Queue {
@@ -120,6 +125,22 @@ pub trait Queue {
     /// Advance the device's cursor after it has received all entries up to
     /// `upto`. The caller must authenticate the acknowledging device.
     fn ack(&mut self, group: GroupId, device: DeviceId, upto: Seq) -> Result<(), QueueError>;
+
+    /// Groups where entries wait for the device.
+    fn backlog(&self, device: DeviceId) -> Result<Vec<Backlog>, QueueError>;
+
+    /// Release a device's entries up to `upto` in its place. The device stays
+    /// a member and receives everything after `upto`, so a delayed or repeated
+    /// call never takes later entries. The caller must first record what the
+    /// device loses, so that it is told (AGENTS.md invariant 4).
+    fn release_backlog(
+        &mut self,
+        group: GroupId,
+        device: DeviceId,
+        upto: Seq,
+    ) -> Result<(), QueueError> {
+        self.ack(group, device, upto)
+    }
 
     /// Remove a device after the caller has confirmed its deactivation.
     fn deactivate(&mut self, device: DeviceId) -> Result<(), QueueError>;

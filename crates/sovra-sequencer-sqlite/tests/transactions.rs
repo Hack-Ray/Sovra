@@ -6,7 +6,9 @@ use std::{
 use rusqlite::Connection;
 use sovra_protocol::{DeviceId, Epoch, GroupId};
 use sovra_sequencer::{CommitError, Leaf, LeafKind, MembershipChange, MembershipLimits, Sequencer};
-use sovra_sequencer_sqlite::{provision_registered_leaf, SqliteSequencer, REGISTRY_SCHEMA, SCHEMA};
+use sovra_sequencer_sqlite::{
+    provision_registered_leaf, SqliteSequencer, DEPARTING_SCHEMA, REGISTRY_SCHEMA, SCHEMA,
+};
 
 const GROUP: GroupId = GroupId(u128::MAX);
 const SENDER: DeviceId = DeviceId(1);
@@ -146,6 +148,7 @@ fn epoch_does_not_overflow_sqlite_integer() {
 fn install_schema(connection: &Connection) {
     connection.execute_batch(SCHEMA).unwrap();
     connection.execute_batch(REGISTRY_SCHEMA).unwrap();
+    connection.execute_batch(DEPARTING_SCHEMA).unwrap();
 }
 
 #[test]

@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sovra_ports::server::{
-    ChallengeNonce, DeviceSignature, Frame, Refusal, SendRejection, SessionToken,
+    ChallengeNonce, DeviceSignature, Frame, Notice, Refusal, SendRejection, SessionToken,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use uuid::Uuid;
@@ -70,6 +70,84 @@ enum WireRefusal {
     Invalid,
     Replaced,
     Unavailable,
+    Deactivated,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum WireNotice {
+    InactiveDevice {
+        device: Uuid,
+        day: u32,
+        deactivate_at: Decimal,
+    },
+    BacklogCleared {
+        group: Uuid,
+        upto: Decimal,
+        rejoin: bool,
+    },
+    RemovalNeeded {
+        group: Uuid,
+        device: Uuid,
+    },
+}
+
+impl From<Notice> for WireNotice {
+    fn from(notice: Notice) -> Self {
+        match notice {
+            Notice::InactiveDevice {
+                device,
+                day,
+                deactivate_at,
+            } => Self::InactiveDevice {
+                device: uuid(device.0),
+                day,
+                deactivate_at: Decimal(deactivate_at),
+            },
+            Notice::BacklogCleared {
+                group,
+                upto,
+                rejoin,
+            } => Self::BacklogCleared {
+                group: uuid(group.0),
+                upto: Decimal(upto.0),
+                rejoin,
+            },
+            Notice::RemovalNeeded { group, device } => Self::RemovalNeeded {
+                group: uuid(group.0),
+                device: uuid(device.0),
+            },
+        }
+    }
+}
+
+impl From<WireNotice> for Notice {
+    fn from(notice: WireNotice) -> Self {
+        match notice {
+            WireNotice::InactiveDevice {
+                device,
+                day,
+                deactivate_at,
+            } => Self::InactiveDevice {
+                device: DeviceId(device.as_u128()),
+                day,
+                deactivate_at: deactivate_at.0,
+            },
+            WireNotice::BacklogCleared {
+                group,
+                upto,
+                rejoin,
+            } => Self::BacklogCleared {
+                group: GroupId(group.as_u128()),
+                upto: Seq(upto.0),
+                rejoin,
+            },
+            WireNotice::RemovalNeeded { group, device } => Self::RemovalNeeded {
+                group: GroupId(group.as_u128()),
+                device: DeviceId(device.as_u128()),
+            },
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
@@ -104,6 +182,9 @@ enum Wire {
         group: Uuid,
         upto: Decimal,
     },
+    AckNotice {
+        notice: WireNotice,
+    },
     Challenge {
         nonce: Vec<u8>,
     },
@@ -127,6 +208,9 @@ enum Wire {
     },
     NotMember {
         group: Uuid,
+    },
+    Notice {
+        notice: WireNotice,
     },
     Refused {
         reason: WireRefusal,
@@ -204,6 +288,12 @@ impl From<&Frame> for Wire {
                 group: uuid(group.0),
                 upto: Decimal(upto.0),
             },
+            Frame::AckNotice(notice) => Self::AckNotice {
+                notice: (*notice).into(),
+            },
+            Frame::Notice(notice) => Self::Notice {
+                notice: (*notice).into(),
+            },
             Frame::Challenge(nonce) => Self::Challenge {
                 nonce: nonce.0.to_vec(),
             },
@@ -244,6 +334,7 @@ impl From<&Frame> for Wire {
                     Refusal::Invalid => WireRefusal::Invalid,
                     Refusal::Replaced => WireRefusal::Replaced,
                     Refusal::Unavailable => WireRefusal::Unavailable,
+                    Refusal::Deactivated => WireRefusal::Deactivated,
                 },
             },
         }
@@ -285,6 +376,8 @@ impl TryFrom<Wire> for Frame {
                 group: GroupId(group.as_u128()),
                 upto: Seq(upto.0),
             },
+            Wire::AckNotice { notice } => Self::AckNotice(notice.into()),
+            Wire::Notice { notice } => Self::Notice(notice.into()),
             Wire::Challenge { nonce } => {
                 Self::Challenge(ChallengeNonce(nonce.try_into().map_err(|_| DecodeError)?))
             }
@@ -324,6 +417,7 @@ impl TryFrom<Wire> for Frame {
                 WireRefusal::Invalid => Refusal::Invalid,
                 WireRefusal::Replaced => Refusal::Replaced,
                 WireRefusal::Unavailable => Refusal::Unavailable,
+                WireRefusal::Deactivated => Refusal::Deactivated,
             }),
         })
     }
@@ -361,6 +455,21 @@ mod tests {
             },
             Frame::Challenge(ChallengeNonce([1; 32])),
             Frame::Refused(Refusal::Busy),
+            Frame::Refused(Refusal::Deactivated),
+            Frame::Notice(Notice::InactiveDevice {
+                device: DeviceId(9),
+                day: 60,
+                deactivate_at: u64::MAX,
+            }),
+            Frame::Notice(Notice::RemovalNeeded {
+                group: GroupId(2),
+                device: DeviceId(9),
+            }),
+            Frame::AckNotice(Notice::BacklogCleared {
+                group: GroupId(2),
+                upto: Seq(7),
+                rejoin: true,
+            }),
             Frame::Ready,
         ];
         for frame in frames {
@@ -382,6 +491,26 @@ mod tests {
         assert_eq!(
             decode(r#"{"type":"ack","group":"00000000-0000-0000-0000-000000000001","upto":"+5"}"#),
             Err(DecodeError)
+        );
+    }
+
+    #[test]
+    fn notices_use_the_documented_shape() {
+        let text = encode(&Frame::Notice(Notice::BacklogCleared {
+            group: GroupId(1),
+            upto: Seq(42),
+            rejoin: true,
+        }));
+        assert_eq!(
+            text,
+            concat!(
+                r#"{"type":"notice","notice":{"kind":"backlog_cleared","#,
+                r#""group":"00000000-0000-0000-0000-000000000001","upto":"42","rejoin":true}}"#
+            )
+        );
+        assert_eq!(
+            encode(&Frame::Refused(Refusal::Deactivated)),
+            r#"{"type":"refused","reason":"deactivated"}"#
         );
     }
 

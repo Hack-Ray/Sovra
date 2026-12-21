@@ -45,6 +45,36 @@ pub enum Refusal {
     Replaced,
     /// Metadata or queue storage failed; reconnect with backoff.
     Unavailable,
+    /// This device was deactivated after 90 days without contact (ADR-0002).
+    /// Sent only after its session and signature verified; anyone else gets
+    /// `Unauthorized`.
+    Deactivated,
+}
+
+/// Something a device has to know about besides messages. The server keeps
+/// reporting it on new connections until it is settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Notice {
+    /// Another device of the same persona has been away for `day` days.
+    /// Without contact it is deactivated at `deactivate_at` (Unix seconds) or
+    /// later. Settled by the acknowledgement or by the device's return.
+    InactiveDevice {
+        device: DeviceId,
+        day: u32,
+        deactivate_at: u64,
+    },
+    /// This device was away for 90 days as its persona's last active device,
+    /// so the server released its entries up to `upto`. With `rejoin` a commit
+    /// was among them and the device must rejoin the group. Settled by the
+    /// acknowledgement.
+    BacklogCleared {
+        group: GroupId,
+        upto: Seq,
+        rejoin: bool,
+    },
+    /// A deactivated device left the group's roster but is still in its MLS
+    /// tree. Settled only by a commit that removes it.
+    RemovalNeeded { group: GroupId, device: DeviceId },
 }
 
 /// Why a sent envelope was not accepted. The connection stays open.
@@ -80,6 +110,8 @@ pub enum Frame {
     Resume { group: GroupId },
     /// Device -> server: everything up to `upto` in a group is received.
     Ack { group: GroupId, upto: Seq },
+    /// Device -> server: this notice was received and handled.
+    AckNotice(Notice),
     /// Server -> device: sign this challenge with the device key.
     Challenge(ChallengeNonce),
     /// Server -> device: the connection is bound to the device.
@@ -104,6 +136,8 @@ pub enum Frame {
     },
     /// Server -> device: the device is not a member of this group's queue.
     NotMember { group: GroupId },
+    /// Server -> device: see `Notice`.
+    Notice(Notice),
     /// Server -> device: the connection is closing.
     Refused(Refusal),
 }

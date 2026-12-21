@@ -7,14 +7,15 @@
 //! `Gateway`, so the epoch read for a delivery covers every appended entry.
 //!
 //! Every frame from an authenticated connection first reads the device's
-//! latest directory state. A revoked device gets no further deliveries and
-//! cannot move a cursor, even before the queue cleanup has run (ADR-0002).
+//! latest directory state. A revoked or deactivated device gets no further
+//! deliveries and cannot move a cursor, even before the queue cleanup has run
+//! (ADR-0002).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use sovra_ports::server::{
-    ChallengeNonce, DeviceSignature, Frame, Refusal, SendRejection, SessionToken,
+    ChallengeNonce, DeviceSignature, Frame, Notice, Refusal, SendRejection, SessionToken,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use sovra_queue::{AppendError, Queue, QueueError};
@@ -41,7 +42,7 @@ pub trait Accounts {
     fn account(&self, session: &SessionToken) -> Option<Account>;
 }
 
-/// An approved, active device and its directory signing key.
+/// An approved device's account and directory signing key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceKey {
     pub account: Account,
@@ -51,10 +52,28 @@ pub struct DeviceKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unavailable;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceStatus {
+    Active(DeviceKey),
+    /// Away for 90 days (ADR-0002). The key only proves who is asking; the
+    /// device may not send, receive or acknowledge.
+    Deactivated(DeviceKey),
+}
+
 /// The device directory as of the latest committed metadata.
 pub trait Devices {
-    /// `None` for unknown, revoked and deactivated devices.
-    fn active(&mut self, device: DeviceId) -> Result<Option<DeviceKey>, Unavailable>;
+    /// `None` for unknown and revoked devices.
+    fn status(&mut self, device: DeviceId) -> Result<Option<DeviceStatus>, Unavailable>;
+
+    /// Record contact with authenticated devices now. Returns those that were
+    /// closed first and are no longer active.
+    fn seen(&mut self, devices: &[DeviceId]) -> Result<Vec<DeviceId>, Unavailable>;
+
+    /// Everything the device still has to be told.
+    fn notices(&mut self, device: DeviceId) -> Result<Vec<Notice>, Unavailable>;
+
+    /// The device handled a notice. Unknown and settled notices are ignored.
+    fn acknowledge(&mut self, device: DeviceId, notice: Notice) -> Result<(), Unavailable>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +109,9 @@ pub struct Limits {
     /// acknowledgement for this long, marks a stalled client; its
     /// connection is closed and it resumes from the cursor on reconnect.
     pub stall_secs: u64,
+    /// Notices a connection may hold without an acknowledgement. The send
+    /// buffer has room for them besides deliveries and answers.
+    pub max_notices: usize,
 }
 
 impl Default for Limits {
@@ -102,6 +124,7 @@ impl Default for Limits {
             max_unacked: 256,
             max_unacked_bytes: 4 * 1024 * 1024,
             stall_secs: 60,
+            max_notices: 16,
         }
     }
 }
@@ -150,6 +173,9 @@ struct Session<O> {
     /// Entries are waiting but the window is full.
     blocked: bool,
     blocked_since: Option<u64>,
+    /// Notices pushed on this connection, and those not acknowledged yet.
+    noticed: HashSet<Notice>,
+    unacked_notices: HashSet<Notice>,
 }
 
 impl<O> Session<O> {
@@ -164,6 +190,8 @@ impl<O> Session<O> {
             unacked_bytes: 0,
             blocked: false,
             blocked_since: None,
+            noticed: HashSet::new(),
+            unacked_notices: HashSet::new(),
         }
     }
 
@@ -284,7 +312,8 @@ where
 
     /// Bind a connection to a device. Expiry, an unknown or revoked device,
     /// another account's session and a bad signature all return the same
-    /// refusal.
+    /// refusal. Only a deactivated device that proved both its session and
+    /// its key learns that it was deactivated.
     pub fn authenticate(
         &mut self,
         challenge: Challenge,
@@ -308,13 +337,15 @@ where
             return Err(Refusal::Unauthorized);
         }
         let account = self.accounts.account(&session);
-        let key = self
+        let status = self
             .devices
-            .active(device)
+            .status(device)
             .map_err(|_| Refusal::Unavailable)?;
         let message = connect_message(&challenge.nonce, device);
-        let verified = match (account, key) {
-            (Some(account), Some(key)) if account == key.account => {
+        let verified = match (account, status) {
+            (Some(account), Some(DeviceStatus::Active(key) | DeviceStatus::Deactivated(key)))
+                if account == key.account =>
+            {
                 verify(key.signing_key, &message, signature)
             }
             _ => false,
@@ -322,6 +353,23 @@ where
         if !verified {
             return Err(Refusal::Unauthorized);
         }
+        if matches!(status, Some(DeviceStatus::Deactivated(_))) {
+            return Err(Refusal::Deactivated);
+        }
+        // A deactivation that committed since the status was read wins.
+        let closed = self
+            .devices
+            .seen(&[device])
+            .map_err(|_| Refusal::Unavailable)?;
+        if !closed.is_empty() {
+            return Err(self.check(device).err().unwrap_or(Refusal::Unavailable));
+        }
+        // Read after the contact is recorded: nothing more is cleared from
+        // here on. A device that cannot be told what it lost must retry.
+        let notices = self
+            .devices
+            .notices(device)
+            .map_err(|_| Refusal::Unavailable)?;
         if let Some(previous) = self.sessions.remove(&device) {
             self.owners.remove(&previous.id);
             previous
@@ -335,7 +383,71 @@ where
         self.next_session += 1;
         self.owners.insert(id, device);
         self.sessions.insert(device, Session::new(id, outbox));
+        self.push_notices(device, notices);
         Ok(id)
+    }
+
+    /// Record contact for every live connection, then push notices that are
+    /// new since the last call. A device that stays connected never counts as
+    /// away. Returns false if the contact was not recorded; the caller must
+    /// not review inactivity then.
+    pub fn refresh(&mut self) -> bool {
+        let devices: Vec<_> = self.sessions.keys().copied().collect();
+        let Ok(closed) = self.devices.seen(&devices) else {
+            return false;
+        };
+        for device in closed {
+            let refusal = self.check(device).err().unwrap_or(Refusal::Unavailable);
+            self.close(device, refusal);
+        }
+        for device in devices {
+            self.notify(device);
+        }
+        true
+    }
+
+    /// A failed read leaves the notices for the next refresh or connection.
+    fn notify(&mut self, device: DeviceId) -> Flow {
+        if self.sessions.contains_key(&device) {
+            if let Ok(notices) = self.devices.notices(device) {
+                return self.push_notices(device, notices);
+            }
+        }
+        Flow::Open
+    }
+
+    fn push_notices(&mut self, device: DeviceId, notices: Vec<Notice>) -> Flow {
+        let Some(session) = self.sessions.get_mut(&device) else {
+            return Flow::Closed;
+        };
+        // Settled notices are forgotten and no longer hold the window.
+        session.noticed.retain(|sent| notices.contains(sent));
+        session
+            .unacked_notices
+            .retain(|sent| notices.contains(sent));
+        for notice in notices {
+            if session.unacked_notices.len() >= self.limits.max_notices {
+                break;
+            }
+            if !session.noticed.insert(notice) {
+                continue;
+            }
+            session.unacked_notices.insert(notice);
+            if session.outbox.push(Frame::Notice(notice)).is_err() {
+                return self.drop_session(device);
+            }
+        }
+        Flow::Open
+    }
+
+    fn acknowledge(&mut self, device: DeviceId, notice: Notice) -> Flow {
+        if self.devices.acknowledge(device, notice).is_err() {
+            return self.close(device, Refusal::Unavailable);
+        }
+        if let Some(session) = self.sessions.get_mut(&device) {
+            session.unacked_notices.remove(&notice);
+        }
+        self.notify(device)
     }
 
     /// Forget a connection that ended.
@@ -402,6 +514,7 @@ where
                 self.fill(device)
             }
             Frame::Ack { group, upto } => self.ack(device, group, upto),
+            Frame::AckNotice(notice) => self.acknowledge(device, notice),
             // A second answer is a replay: the challenge is already spent.
             Frame::Authenticate { .. } => self.close(device, Refusal::Unauthorized),
             _ => self.close(device, Refusal::Invalid),
@@ -409,8 +522,9 @@ where
     }
 
     fn check(&mut self, device: DeviceId) -> Result<(), Refusal> {
-        match self.devices.active(device) {
-            Ok(Some(_)) => Ok(()),
+        match self.devices.status(device) {
+            Ok(Some(DeviceStatus::Active(_))) => Ok(()),
+            Ok(Some(DeviceStatus::Deactivated(_))) => Err(Refusal::Deactivated),
             Ok(None) => Err(Refusal::Unauthorized),
             Err(Unavailable) => Err(Refusal::Unavailable),
         }

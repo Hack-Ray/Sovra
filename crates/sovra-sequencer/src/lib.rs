@@ -88,7 +88,12 @@ pub trait Sequencer {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Membership(BTreeMap<DeviceId, LeafKind>);
+pub struct Membership {
+    leaves: BTreeMap<DeviceId, LeafKind>,
+    /// Deactivated devices still in the MLS tree. They no longer send or
+    /// receive; a member's commit removes them.
+    departing: BTreeMap<DeviceId, LeafKind>,
+}
 
 impl Membership {
     pub fn from_leaves(
@@ -110,18 +115,19 @@ impl Membership {
     ) -> Result<Self, CommitError> {
         let mut updated = self.clone();
         for leaf in remove {
-            if updated.0.remove(leaf).is_none() {
+            if updated.leaves.remove(leaf).is_none() && updated.departing.remove(leaf).is_none() {
                 return Err(CommitError::InvalidMembershipChange);
             }
         }
         for leaf in add {
-            if self.0.contains_key(&leaf.device)
-                || updated.0.insert(leaf.device, leaf.kind).is_some()
+            if self.leaves.contains_key(&leaf.device)
+                || self.departing.contains_key(&leaf.device)
+                || updated.leaves.insert(leaf.device, leaf.kind).is_some()
             {
                 return Err(CommitError::InvalidMembershipChange);
             }
         }
-        if updated.0.len() > self.0.len() && updated.0.len() > limits.leaves {
+        if updated.len() > self.len() && updated.len() > limits.leaves {
             return Err(CommitError::LeafLimitExceeded);
         }
         let executors = updated.executor_count();
@@ -131,30 +137,51 @@ impl Membership {
         Ok(updated)
     }
 
+    /// Leaves in the MLS tree, including departing ones.
+    fn len(&self) -> usize {
+        self.leaves.len() + self.departing.len()
+    }
+
     fn executor_count(&self) -> usize {
-        self.0
+        self.leaves
             .values()
+            .chain(self.departing.values())
             .filter(|&&kind| kind == LeafKind::Executor)
             .count()
     }
 
-    pub fn from_stored(leaves: impl IntoIterator<Item = Leaf>) -> Self {
-        Self(
+    pub fn from_stored(
+        leaves: impl IntoIterator<Item = Leaf>,
+        departing: impl IntoIterator<Item = Leaf>,
+    ) -> Self {
+        fn collect(leaves: impl IntoIterator<Item = Leaf>) -> BTreeMap<DeviceId, LeafKind> {
             leaves
                 .into_iter()
                 .map(|leaf| (leaf.device, leaf.kind))
-                .collect(),
-        )
+                .collect()
+        }
+        Self {
+            leaves: collect(leaves),
+            departing: collect(departing),
+        }
+    }
+
+    /// Take a deactivated device off the roster and leave its MLS leaf for a
+    /// member to remove.
+    fn depart(&mut self, device: DeviceId) {
+        if let Some(kind) = self.leaves.remove(&device) {
+            self.departing.insert(device, kind);
+        }
     }
 
     pub fn contains(&self, device: DeviceId) -> bool {
-        self.0.contains_key(&device)
+        self.leaves.contains_key(&device)
     }
 
     pub fn recipients(&self, sender: DeviceId) -> Result<Vec<DeviceId>, CommitError> {
         self.require_member(sender)?;
         Ok(self
-            .0
+            .leaves
             .keys()
             .copied()
             .filter(|device| *device != sender)
@@ -180,7 +207,7 @@ impl Membership {
     }
 
     fn require_member(&self, sender: DeviceId) -> Result<(), CommitError> {
-        if self.0.contains_key(&sender) {
+        if self.leaves.contains_key(&sender) {
             Ok(())
         } else {
             Err(CommitError::NotAMember)
@@ -210,6 +237,15 @@ impl InMemorySequencer {
     /// Drop a device from the registry. Rosters change only through a commit.
     pub fn retire(&mut self, device: DeviceId) {
         self.registry.remove(&device);
+    }
+
+    /// Drop a deactivated device from the registry and every roster. Commits
+    /// may still name it as removed.
+    pub fn deactivate(&mut self, device: DeviceId) {
+        self.retire(device);
+        for (_, membership) in self.groups.values_mut() {
+            membership.depart(device);
+        }
     }
 }
 
@@ -388,16 +424,19 @@ mod tests {
 
     #[test]
     fn executor_growth_is_rejected_even_when_the_total_is_unchanged() {
-        let membership = Membership::from_stored([
-            Leaf {
-                device: A,
-                kind: LeafKind::Member,
-            },
-            Leaf {
-                device: B,
-                kind: LeafKind::Executor,
-            },
-        ]);
+        let membership = Membership::from_stored(
+            [
+                Leaf {
+                    device: A,
+                    kind: LeafKind::Member,
+                },
+                Leaf {
+                    device: B,
+                    kind: LeafKind::Executor,
+                },
+            ],
+            [],
+        );
         assert_eq!(
             membership
                 .with_change(

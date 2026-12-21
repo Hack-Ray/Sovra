@@ -6,7 +6,7 @@ use sovra_ports::{
     Clock,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
-use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError, Recorded};
+use sovra_queue::{AppendError, AppendOutcome, Backlog, Queue, QueueError, Recorded};
 use std::{ops::RangeInclusive, path::PathBuf, time::Instant};
 
 mod cold;
@@ -419,6 +419,39 @@ impl Queue for SqliteQueue {
             prune(&tx, &group, current + 1..=upto, now)?;
         }
         tx.commit().map_err(io_error)
+    }
+
+    fn backlog(&self, device: DeviceId) -> Result<Vec<Backlog>, QueueError> {
+        // One statement, so the head and both checks see the same snapshot.
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT group_id, head, handshake FROM (
+                     SELECT member.group_id, heads.head,
+                         EXISTS (SELECT 1 FROM queue_handshake AS entry
+                                 WHERE entry.group_id = member.group_id
+                                   AND entry.seq > member.cursor
+                                   AND entry.sender != member.device_id) AS handshake,
+                         EXISTS (SELECT 1 FROM queue_application AS entry
+                                 WHERE entry.group_id = member.group_id
+                                   AND entry.seq > member.cursor
+                                   AND entry.sender != member.device_id) AS application
+                     FROM queue_members AS member
+                     JOIN queue_heads AS heads USING (group_id)
+                     WHERE member.device_id = ?1
+                 ) WHERE handshake OR application ORDER BY group_id",
+            )
+            .map_err(io_error)?;
+        let rows = statement
+            .query_map([device.0.to_be_bytes()], |row| {
+                Ok(Backlog {
+                    group: GroupId(u128::from_be_bytes(row.get(0)?)),
+                    upto: Seq(row.get(1)?),
+                    handshake: row.get(2)?,
+                })
+            })
+            .map_err(io_error)?;
+        rows.collect::<Result<_, _>>().map_err(io_error)
     }
 
     fn deactivate(&mut self, device: DeviceId) -> Result<(), QueueError> {

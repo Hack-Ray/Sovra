@@ -5,19 +5,20 @@ use sovra_directory_sqlite::{DeviceHooks, DirectoryError, SqliteDirectory};
 use sovra_protocol::DeviceId;
 use sovra_queue::{Queue, QueueError};
 use sovra_sequencer::{Leaf, LeafKind};
-use sovra_sequencer_sqlite::{provision_registered_leaf, retire_registered_leaf};
+use sovra_sequencer_sqlite::{depart_groups, provision_registered_leaf, retire_registered_leaf};
 
 pub const QUEUE_REVOCATIONS_SCHEMA: &str =
     include_str!("../migrations/metadata/006_queue_revocations.sql");
 
 /// Opens the device directory on the metadata database. Approving a device
-/// registers its leaf and revoking it removes the registration, each in the
-/// same transaction as the device record.
+/// registers its leaf, and revoking or deactivating it removes the
+/// registration, each in the same transaction as the device record.
 pub fn open_directory(connection: Connection) -> Result<SqliteDirectory, DirectoryError> {
     Ok(SqliteDirectory::new(connection)?.with_hooks(DeviceHooks {
         validate_leaf: sovra_directory_mls::verify_leaf,
         enrolled: register,
         revoked: retire,
+        deactivated: deactivate,
     }))
 }
 
@@ -42,6 +43,14 @@ fn retire(connection: &Connection, device: DeviceId) -> Result<(), DirectoryErro
     Ok(())
 }
 
+/// No commit exists yet, so the leaves stay recorded as departing until a
+/// member removes them from the MLS group.
+fn deactivate(connection: &Connection, device: DeviceId) -> Result<(), DirectoryError> {
+    retire(connection, device)?;
+    depart_groups(connection, device).map_err(|_| DirectoryError)
+}
+
+/// Closes revoked and deactivated devices in the queue database.
 pub fn apply_queue_revocations(
     metadata: &Connection,
     queue: &mut impl Queue,

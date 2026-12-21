@@ -1,17 +1,24 @@
 use std::{
     path::{Path, PathBuf},
-    sync::Barrier,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Barrier,
+    },
     thread,
 };
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use rusqlite::Connection;
 use sovra_directory::{
-    AccountId, Approval, Device, DirectoryError, Enrollment, FallbackRotation, KeyPackage,
-    LeafError, LogPosition, PackageKind, PersonaId, Requester, Revocation, VerifiedDeviceLog,
+    activity::DAY_SECS, AccountId, Approval, Device, DirectoryError, Enrollment, FallbackRotation,
+    KeyPackage, LeafError, LogPosition, PackageKind, PersonaId, Requester, Revocation,
+    VerifiedDeviceLog,
 };
-use sovra_directory_sqlite::{DeviceHooks, SqliteDirectory, SCHEMA};
-use sovra_protocol::DeviceId;
+use sovra_directory_sqlite::{
+    ClearedBacklog, DeviceHooks, KnownDevice, SqliteDirectory, ACTIVITY_SCHEMA, SCHEMA,
+};
+use sovra_ports::Clock;
+use sovra_protocol::{DeviceId, GroupId, Seq};
 
 const OWNER: AccountId = AccountId(u128::MAX - 8);
 const ROOT: u8 = 1;
@@ -31,9 +38,10 @@ impl TestDb {
             .pragma_update(None, "journal_mode", "WAL")
             .unwrap();
         connection
-            .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 4;")
+            .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 8;")
             .unwrap();
         connection.execute_batch(SCHEMA).unwrap();
+        connection.execute_batch(ACTIVITY_SCHEMA).unwrap();
         let mut store = SqliteDirectory::new(connection).unwrap();
         let persona = register(&mut store, OWNER, ROOT).unwrap();
         Self {
@@ -135,6 +143,7 @@ fn only_lifetime_errors_are_skipped_and_skipped_packages_remain_reserved() {
         },
         enrolled: |_, _| Ok(()),
         revoked: |_, _| Ok(()),
+        deactivated: |_, _| Ok(()),
     });
     assert_eq!(
         checking.take_key_package(db.requester(), db.persona, root),
@@ -362,14 +371,14 @@ fn invalid_account_cannot_consume_and_invalid_stored_evidence_is_rejected() {
 }
 
 #[test]
-fn active_device_reports_owner_and_key_until_revocation() {
+fn find_device_reports_owner_and_key_until_revocation() {
     let db = TestDb::new();
     let mut store = db.open();
     assert_eq!(
-        store.active_device(device(ROOT).id),
-        Ok(Some((OWNER, device(ROOT))))
+        store.find_device(device(ROOT).id),
+        Ok(Some(KnownDevice::Active(OWNER, device(ROOT))))
     );
-    assert_eq!(store.active_device(device(42).id), Ok(None));
+    assert_eq!(store.find_device(device(42).id), Ok(None));
 
     let position = store.next_log_position(OWNER, db.persona).unwrap();
     store
@@ -377,8 +386,8 @@ fn active_device_reports_owner_and_key_until_revocation() {
         .unwrap();
     // A second connection sees the committed enrollment.
     assert_eq!(
-        db.open().active_device(device(2).id),
-        Ok(Some((OWNER, device(2))))
+        db.open().find_device(device(2).id),
+        Ok(Some(KnownDevice::Active(OWNER, device(2))))
     );
 
     let position = store.next_log_position(OWNER, db.persona).unwrap();
@@ -392,9 +401,241 @@ fn active_device_reports_owner_and_key_until_revocation() {
         .sign(&revocation.signing_message_v2(db.persona, position.previous_hash))
         .to_bytes();
     store.revoke_device(OWNER, db.persona, revocation).unwrap();
-    assert_eq!(db.open().active_device(device(2).id), Ok(None));
+    assert_eq!(db.open().find_device(device(2).id), Ok(None));
     assert_eq!(
-        db.open().active_device(device(ROOT).id),
-        Ok(Some((OWNER, device(ROOT))))
+        db.open().find_device(device(ROOT).id),
+        Ok(Some(KnownDevice::Active(OWNER, device(ROOT))))
     );
+}
+
+// ---- Inactivity (ADR-0002) ----
+
+#[derive(Clone)]
+struct TestClock(Arc<AtomicU64>);
+
+impl Clock for TestClock {
+    fn now_unix(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Slots 1 (root) and 2 of one persona, both last seen at the start and past
+/// the final reminder, so the next review a day later decides.
+fn both_expiring() -> (TestDb, TestClock) {
+    let db = TestDb::new();
+    let clock = TestClock(Arc::new(AtomicU64::new(1_000_000)));
+    let mut store = db.open().with_clock(clock.clone());
+    let position = store.next_log_position(OWNER, db.persona).unwrap();
+    store
+        .enroll_device(OWNER, db.persona, enrollment(db.persona, position, 2))
+        .unwrap();
+    // The fixture registered the root with the system clock.
+    Connection::open(&db.path)
+        .unwrap()
+        .execute("UPDATE device_activity SET last_seen_at = 1000000", [])
+        .unwrap();
+    clock.0.fetch_add(89 * DAY_SECS, Ordering::SeqCst);
+    assert_eq!(store.review_activity().unwrap().reminded, 2);
+    clock.0.fetch_add(DAY_SECS, Ordering::SeqCst);
+    (db, clock)
+}
+
+fn active(store: &SqliteDirectory) -> Vec<u8> {
+    [ROOT, 2]
+        .into_iter()
+        .filter(|slot| {
+            matches!(
+                store.find_device(device(*slot).id).unwrap(),
+                Some(KnownDevice::Active(..))
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn concurrent_reviews_of_two_expired_devices_leave_one_active() {
+    for _ in 0..8 {
+        let (db, clock) = both_expiring();
+        let barrier = Barrier::new(4);
+        let deactivated: usize = thread::scope(|scope| {
+            let reviews: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut store = db.open().with_clock(clock.clone());
+                        barrier.wait();
+                        store.review_activity().unwrap().deactivated
+                    })
+                })
+                .collect();
+            reviews.into_iter().map(|run| run.join().unwrap()).sum()
+        });
+        assert_eq!(deactivated, 1);
+        assert_eq!(active(&db.open()).len(), 1);
+    }
+}
+
+#[test]
+fn a_returning_device_and_a_review_agree_on_the_outcome() {
+    for round in 0..40 {
+        let (db, clock) = both_expiring();
+        // The root is the survivor by a second, so slot 2 is the candidate.
+        Connection::open(&db.path)
+            .unwrap()
+            .execute(
+                "UPDATE device_activity SET last_seen_at = 1000001 WHERE device_id = ?1",
+                [device(ROOT).id.0.to_be_bytes()],
+            )
+            .unwrap();
+        clock.0.fetch_add(1, Ordering::SeqCst);
+        let barrier = Barrier::new(2);
+        let refused = thread::scope(|scope| {
+            let review = scope.spawn(|| {
+                let mut store = db.open().with_clock(clock.clone());
+                barrier.wait();
+                if round % 2 == 0 {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                store.review_activity().unwrap()
+            });
+            let mut store = db.open().with_clock(clock.clone());
+            barrier.wait();
+            if round % 2 == 1 {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let refused = store.seen(&[device(2).id]).unwrap();
+            review.join().unwrap();
+            refused
+        });
+        if refused.is_empty() {
+            // The returned device stays, and the review may close the root.
+            assert!(active(&db.open()).contains(&2));
+        } else {
+            assert_eq!(active(&db.open()), [ROOT]);
+        }
+    }
+}
+
+#[test]
+fn a_device_that_returns_before_its_clear_is_recorded_loses_nothing() {
+    let (db, clock) = both_expiring();
+    let mut store = db.open().with_clock(clock);
+    let review = store.review_activity().unwrap();
+    assert_eq!((review.deactivated, review.clear.len()), (1, 1));
+    let survivor = review.clear[0];
+    let cleared = ClearedBacklog {
+        group: GroupId(1),
+        upto: Seq(9),
+        rejoin: true,
+    };
+    assert_eq!(db.open().seen(&[survivor]), Ok(vec![]));
+    assert_eq!(store.record_cleared(survivor, &[cleared]), Ok(false));
+    assert_eq!(store.cleared_backlogs(survivor), Ok(vec![]));
+}
+
+#[test]
+fn a_clear_is_reported_until_it_is_released_and_acknowledged() {
+    let (db, clock) = both_expiring();
+    let mut store = db.open().with_clock(clock);
+    let survivor = store.review_activity().unwrap().clear[0];
+    let entry = |upto, rejoin| ClearedBacklog {
+        group: GroupId(1),
+        upto: Seq(upto),
+        rejoin,
+    };
+    assert_eq!(store.record_cleared(survivor, &[entry(5, true)]), Ok(true));
+    // A later clear without commits keeps the need to rejoin.
+    assert_eq!(store.record_cleared(survivor, &[entry(9, false)]), Ok(true));
+    let latest = entry(9, true);
+    assert_eq!(store.unreleased_backlogs(), Ok(vec![(survivor, latest)]));
+
+    // Acknowledged before the queue acted: it stays recorded.
+    store
+        .acknowledge_cleared(survivor, GroupId(1), Seq(9))
+        .unwrap();
+    assert_eq!(store.cleared_backlogs(survivor), Ok(vec![latest]));
+    // Confirming the superseded clear does not confirm the later one.
+    store.confirm_released(survivor, entry(5, true)).unwrap();
+    assert_eq!(store.unreleased_backlogs().unwrap().len(), 1);
+    store.confirm_released(survivor, latest).unwrap();
+    assert_eq!(store.unreleased_backlogs(), Ok(vec![]));
+    store
+        .acknowledge_cleared(survivor, GroupId(1), Seq(5))
+        .unwrap();
+    assert_eq!(store.cleared_backlogs(survivor), Ok(vec![latest]));
+    store
+        .acknowledge_cleared(survivor, GroupId(1), Seq(9))
+        .unwrap();
+    assert_eq!(store.cleared_backlogs(survivor), Ok(vec![]));
+}
+
+#[test]
+fn an_interrupted_review_leaves_no_trace_and_the_retry_completes_it() {
+    let (db, clock) = both_expiring();
+    let mut failing = db.open().with_clock(clock.clone()).with_hooks(DeviceHooks {
+        validate_leaf: |_, _| Ok(()),
+        enrolled: |_, _| Ok(()),
+        revoked: |_, _| Ok(()),
+        deactivated: |_, _| Err(DirectoryError),
+    });
+    let review = failing.review_activity().unwrap();
+    assert_eq!((review.deactivated, review.failed), (0, 1));
+    assert_eq!(active(&failing).len(), 2);
+    let mut store = db.open().with_clock(clock);
+    assert_eq!(store.review_activity().unwrap().deactivated, 1);
+    assert_eq!(store.review_activity().unwrap().deactivated, 0);
+}
+
+#[test]
+fn signing_a_directory_change_counts_as_contact() {
+    let (db, clock) = both_expiring();
+    let mut store = db.open().with_clock(clock);
+    let position = store.next_log_position(OWNER, db.persona).unwrap();
+    store
+        .enroll_device(OWNER, db.persona, enrollment(db.persona, position, 3))
+        .unwrap();
+    // The root approved a device a moment ago, so only slot 2 is away.
+    assert_eq!(store.reminders(device(2).id), Ok(vec![]));
+    let review = store.review_activity().unwrap();
+    assert_eq!((review.deactivated, review.clear), (1, vec![]));
+    assert_eq!(active(&store), [ROOT]);
+}
+
+#[test]
+fn a_device_revoked_before_the_upgrade_is_not_the_surviving_device() {
+    let (db, clock) = both_expiring();
+    let mut store = db.open().with_clock(clock);
+    let position = store.next_log_position(OWNER, db.persona).unwrap();
+    let mut revocation = Revocation {
+        device: device(2).id,
+        revoker: device(ROOT).id,
+        signature: [0; 64],
+        log_seq: position.seq,
+    };
+    revocation.signature = key(ROOT)
+        .sign(&revocation.signing_message_v2(db.persona, position.previous_hash))
+        .to_bytes();
+    store.revoke_device(OWNER, db.persona, revocation).unwrap();
+    // As after the upgrade: the log knows about the revocation, this table
+    // does not, and the revoked device was seen more recently.
+    Connection::open(&db.path)
+        .unwrap()
+        .execute_batch(
+            "UPDATE device_activity
+             SET state = 'active', reminded_day = 89, reminded_at = 0, last_seen_at = 5;
+             UPDATE device_activity SET last_seen_at = 1
+             WHERE device_id = (SELECT min(device_id) FROM device_activity);",
+        )
+        .unwrap();
+    let review = store.review_activity().unwrap();
+    assert_eq!((review.deactivated, review.clear.len()), (0, 1));
+    assert_eq!(review.clear, [device(ROOT).id]);
+    assert_eq!(active(&store), [ROOT]);
+}
+
+#[test]
+fn older_metadata_schemas_are_refused() {
+    let db = TestDb::new();
+    let connection = Connection::open(&db.path).unwrap();
+    connection.pragma_update(None, "user_version", 7).unwrap();
+    assert!(SqliteDirectory::new(connection).is_err());
 }
