@@ -130,10 +130,13 @@ fn durable_device(world: &mut ScenarioWorld) {
     let dir = tempfile::tempdir().unwrap();
     let connection = rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap();
     connection
-        .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 4;")
+        .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 9;")
         .unwrap();
     connection
         .execute_batch(sovra_directory_sqlite::SCHEMA)
+        .unwrap();
+    connection
+        .execute_batch(sovra_directory_sqlite::ACTIVITY_SCHEMA)
         .unwrap();
     let mut directory = SqliteDirectory::new(connection).unwrap();
     let bootstrap = directory.prepare_persona(FIRST).unwrap();
@@ -853,6 +856,8 @@ pub(crate) fn server_metadata() -> (tempfile::TempDir, SqliteDirectory, PersonaI
         sovra_sequencer_sqlite::REGISTRY_SCHEMA,
         sovra_directory_sqlite::SCHEMA,
         sovra_server::registry::QUEUE_REVOCATIONS_SCHEMA,
+        sovra_sequencer_sqlite::DEPARTING_SCHEMA,
+        sovra_directory_sqlite::ACTIVITY_SCHEMA,
     ] {
         connection.execute_batch(schema).unwrap();
     }

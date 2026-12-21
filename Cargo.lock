@@ -2783,6 +2783,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sovra-directory",
+ "sovra-ports",
  "sovra-protocol",
  "tempfile",
 ]

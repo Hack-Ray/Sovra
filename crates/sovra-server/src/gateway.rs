@@ -54,7 +54,7 @@ const FRAME_OVERHEAD: usize = 128;
 /// The send buffer capacity derived from the delivery window, so deliveries
 /// within the window never overflow it: `(frames, bytes)`.
 pub fn outbox_capacity(limits: Limits, settings: Settings) -> (usize, usize) {
-    let frames = limits.max_unacked + settings.reply_frames;
+    let frames = limits.max_unacked + limits.max_notices + settings.reply_frames;
     let bytes = limits.max_unacked_bytes + MAX_ENVELOPE_BYTES + frames * FRAME_OVERHEAD;
     (frames, bytes)
 }
@@ -92,6 +92,16 @@ where
     /// The shared domain state, for setup and inspection.
     pub fn gateway(&self) -> &SharedGateway<Q, S, D, A> {
         &self.gateway
+    }
+
+    /// Record contact for live connections and push new notices. False means
+    /// contact could not be recorded.
+    pub async fn refresh(&self) -> bool {
+        let recorded = self.run(Gateway::refresh).await.unwrap_or(false);
+        if !recorded {
+            tracing::warn!("gateway contact record failed");
+        }
+        recorded
     }
 
     /// Accept connections until the transport fails, and close stalled
@@ -381,7 +391,7 @@ mod tests {
             };
             assert_eq!(outbox.push(frame), Ok(()), "delivery {seq}");
         }
-        for _ in 0..settings.reply_frames {
+        for _ in 0..limits.max_notices + settings.reply_frames {
             assert_eq!(outbox.push(Frame::Ready), Ok(()));
         }
         assert_eq!(outbox.push(Frame::Ready), Err(Overflow));

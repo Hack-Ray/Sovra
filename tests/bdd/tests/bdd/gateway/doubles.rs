@@ -5,12 +5,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use sovra_gateway::{Account, Accounts, DeviceKey, Devices, Outbox, Overflow, Unavailable};
+use sovra_gateway::{
+    Account, Accounts, DeviceKey, DeviceStatus, Devices, Outbox, Overflow, Unavailable,
+};
 use sovra_ports::server::{
-    Connection, Frame, Inbound, Outbound, PortError, SessionToken, Transport,
+    Connection, Frame, Inbound, Notice, Outbound, PortError, SessionToken, Transport,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, GroupId, MessageId, Seq};
-use sovra_queue::{AppendError, AppendOutcome, Queue, QueueError, Recorded};
+use sovra_queue::{AppendError, AppendOutcome, Backlog, Queue, QueueError, Recorded};
 use tokio::sync::mpsc;
 
 /// The queue contract without cold storage or pruning.
@@ -153,6 +155,30 @@ impl Queue for MemoryQueue {
         Ok(())
     }
 
+    fn backlog(&self, device: DeviceId) -> Result<Vec<Backlog>, QueueError> {
+        let mut groups: Vec<_> = self
+            .cursors
+            .keys()
+            .filter(|(_, member)| *member == device)
+            .map(|(group, _)| *group)
+            .collect();
+        groups.sort_unstable();
+        let mut backlog = vec![];
+        for group in groups {
+            let pending = self.pending(group, device, usize::MAX)?;
+            if !pending.is_empty() {
+                backlog.push(Backlog {
+                    group,
+                    upto: self.head(group),
+                    handshake: pending
+                        .iter()
+                        .any(|(_, envelope)| envelope.kind == EnvelopeKind::Handshake),
+                });
+            }
+        }
+        Ok(backlog)
+    }
+
     fn deactivate(&mut self, device: DeviceId) -> Result<(), QueueError> {
         self.deactivated.insert(device);
         self.cursors.retain(|(_, member), _| *member != device);
@@ -193,12 +219,26 @@ impl FakeDevices {
 }
 
 impl Devices for FakeDevices {
-    fn active(&mut self, device: DeviceId) -> Result<Option<DeviceKey>, Unavailable> {
+    fn status(&mut self, device: DeviceId) -> Result<Option<DeviceStatus>, Unavailable> {
         Ok(self
             .devices
             .get(&device)
             .filter(|(_, active)| *active)
-            .map(|(key, _)| *key))
+            .map(|(key, _)| DeviceStatus::Active(*key)))
+    }
+
+    // The 90-day rule runs against the real directory in
+    // features/device_deactivation.feature.
+    fn seen(&mut self, _: &[DeviceId]) -> Result<Vec<DeviceId>, Unavailable> {
+        Ok(vec![])
+    }
+
+    fn notices(&mut self, _: DeviceId) -> Result<Vec<Notice>, Unavailable> {
+        Ok(vec![])
+    }
+
+    fn acknowledge(&mut self, _: DeviceId, _: Notice) -> Result<(), Unavailable> {
+        Ok(())
     }
 }
 

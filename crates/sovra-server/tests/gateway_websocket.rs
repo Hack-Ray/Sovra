@@ -7,17 +7,20 @@ use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use rusqlite::Connection;
 use sovra_gateway::{
-    connect_message, Account, Accounts, DeviceKey, Devices, Gateway, Limits, Unavailable,
+    connect_message, Account, Accounts, DeviceKey, DeviceStatus, Devices, Gateway, Limits,
+    Unavailable,
 };
 use sovra_ports::{
-    server::{DeviceSignature, Frame, SessionToken},
+    server::{DeviceSignature, Frame, Notice, SessionToken},
     SystemClock,
 };
 use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
 use sovra_queue::Queue;
 use sovra_queue_sqlite::SqliteQueue;
 use sovra_sequencer::{Leaf, LeafKind, MembershipLimits, Sequencer};
-use sovra_sequencer_sqlite::{provision_registered_leaf, SqliteSequencer, REGISTRY_SCHEMA, SCHEMA};
+use sovra_sequencer_sqlite::{
+    provision_registered_leaf, SqliteSequencer, DEPARTING_SCHEMA, REGISTRY_SCHEMA, SCHEMA,
+};
 use sovra_server::gateway::{websocket, wire, Driver, Settings};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
@@ -31,8 +34,20 @@ const WAIT: Duration = Duration::from_secs(30);
 struct Fixed(HashMap<DeviceId, DeviceKey>);
 
 impl Devices for Fixed {
-    fn active(&mut self, device: DeviceId) -> Result<Option<DeviceKey>, Unavailable> {
-        Ok(self.0.get(&device).copied())
+    fn status(&mut self, device: DeviceId) -> Result<Option<DeviceStatus>, Unavailable> {
+        Ok(self.0.get(&device).copied().map(DeviceStatus::Active))
+    }
+
+    fn seen(&mut self, _: &[DeviceId]) -> Result<Vec<DeviceId>, Unavailable> {
+        Ok(vec![])
+    }
+
+    fn notices(&mut self, _: DeviceId) -> Result<Vec<Notice>, Unavailable> {
+        Ok(vec![])
+    }
+
+    fn acknowledge(&mut self, _: DeviceId, _: Notice) -> Result<(), Unavailable> {
+        Ok(())
     }
 }
 
@@ -74,6 +89,7 @@ fn sqlite_sequencer() -> SqliteSequencer {
     let connection = Connection::open_in_memory().unwrap();
     connection.execute_batch(SCHEMA).unwrap();
     connection.execute_batch(REGISTRY_SCHEMA).unwrap();
+    connection.execute_batch(DEPARTING_SCHEMA).unwrap();
     for device in [A, B] {
         let leaf = Leaf {
             device,

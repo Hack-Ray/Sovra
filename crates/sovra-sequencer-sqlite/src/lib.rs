@@ -7,6 +7,7 @@ use sovra_sequencer::{
 /// Applied by the server to its metadata database.
 pub const SCHEMA: &str = include_str!("../migrations/002_sequencer.sql");
 pub const REGISTRY_SCHEMA: &str = include_str!("../migrations/003_registered_leaves.sql");
+pub const DEPARTING_SCHEMA: &str = include_str!("../migrations/008_departing_leaves.sql");
 
 /// Trusted registration code provisions an approved device through its own
 /// metadata connection. The wire sequencer exposes no registration method.
@@ -33,6 +34,41 @@ pub fn retire_registered_leaf(
         [device.0.to_be_bytes()],
     ))?;
     Ok(())
+}
+
+/// Takes a deactivated device off every roster, in the caller's transaction.
+/// Its MLS leaves stay recorded until members commit their removal.
+pub fn depart_groups(connection: &Connection, device: DeviceId) -> Result<(), CommitError> {
+    let device = device.0.to_be_bytes();
+    storage(connection.execute(
+        "INSERT INTO group_departing_leaves (group_id, device_id, executor)
+         SELECT group_id, device_id, executor FROM group_leaves WHERE device_id = ?1",
+        [device],
+    ))?;
+    storage(connection.execute("DELETE FROM group_leaves WHERE device_id = ?1", [device]))?;
+    Ok(())
+}
+
+/// Deactivated devices still waiting for a Remove commit in the groups of
+/// `member`.
+pub fn departing_leaves(
+    connection: &Connection,
+    member: DeviceId,
+) -> Result<Vec<(GroupId, DeviceId)>, CommitError> {
+    let mut statement = storage(connection.prepare_cached(
+        "SELECT departing.group_id, departing.device_id
+         FROM group_departing_leaves AS departing
+         JOIN group_leaves AS leaf
+           ON leaf.group_id = departing.group_id AND leaf.device_id = ?1
+         ORDER BY departing.group_id, departing.device_id",
+    ))?;
+    let rows = storage(statement.query_map([member.0.to_be_bytes()], |row| {
+        Ok((
+            GroupId(u128::from_be_bytes(row.get(0)?)),
+            DeviceId(u128::from_be_bytes(row.get(1)?)),
+        ))
+    }))?;
+    storage(rows.collect())
 }
 
 #[derive(Debug)]
@@ -107,10 +143,13 @@ impl Sequencer for SqliteSequencer {
         // is a second check on the epoch read inside that transaction.
         compare_and_advance_epoch(&tx, &group, current)?;
         for device in change.remove {
-            let affected = storage(tx.execute(
+            let mut affected = 0;
+            for statement in [
                 "DELETE FROM group_leaves WHERE group_id = ?1 AND device_id = ?2",
-                params![group, device.0.to_be_bytes()],
-            ))?;
+                "DELETE FROM group_departing_leaves WHERE group_id = ?1 AND device_id = ?2",
+            ] {
+                affected += storage(tx.execute(statement, params![group, device.0.to_be_bytes()]))?;
+            }
             if affected != 1 {
                 return Err(CommitError::Storage);
             }
@@ -241,22 +280,26 @@ fn compare_and_advance_epoch(
 }
 
 fn read_roster(connection: &Connection, group: &[u8; 16]) -> Result<Membership, CommitError> {
-    let mut statement = storage(
-        connection.prepare("SELECT device_id, executor FROM group_leaves WHERE group_id = ?1"),
-    )?;
-    let leaves = storage(statement.query_map([group], |row| {
-        let bytes: [u8; 16] = row.get(0)?;
-        let kind = if row.get::<_, bool>(1)? {
-            LeafKind::Executor
-        } else {
-            LeafKind::Member
-        };
-        Ok(Leaf {
-            device: DeviceId(u128::from_be_bytes(bytes)),
-            kind,
-        })
-    }))?;
-    storage(leaves.collect::<rusqlite::Result<Vec<_>>>()).map(Membership::from_stored)
+    let read = |sql: &str| {
+        let mut statement = storage(connection.prepare(sql))?;
+        let leaves = storage(statement.query_map([group], |row| {
+            let bytes: [u8; 16] = row.get(0)?;
+            let kind = if row.get::<_, bool>(1)? {
+                LeafKind::Executor
+            } else {
+                LeafKind::Member
+            };
+            Ok(Leaf {
+                device: DeviceId(u128::from_be_bytes(bytes)),
+                kind,
+            })
+        }))?;
+        storage(leaves.collect::<rusqlite::Result<Vec<_>>>())
+    };
+    Ok(Membership::from_stored(
+        read("SELECT device_id, executor FROM group_leaves WHERE group_id = ?1")?,
+        read("SELECT device_id, executor FROM group_departing_leaves WHERE group_id = ?1")?,
+    ))
 }
 
 fn insert_leaf(connection: &Connection, group: &[u8; 16], leaf: &Leaf) -> Result<(), CommitError> {

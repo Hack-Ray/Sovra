@@ -8,7 +8,7 @@ use sovra_directory_sqlite::SqliteDirectory;
 use sovra_queue_sqlite::SqliteQueue;
 use sovra_sequencer::MembershipLimits;
 use sovra_sequencer_sqlite::SqliteSequencer;
-use sovra_server::registry;
+use sovra_server::{gateway::directory::DirectoryDevices, lifecycle, registry};
 
 use crate::r2::R2Config;
 
@@ -20,7 +20,7 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub struct Databases {
     metadata_path: PathBuf,
-    _directory: SqliteDirectory,
+    directory: SqliteDirectory,
     _sequencer: SqliteSequencer,
     queue_revocations: Connection,
     queue: SqliteQueue,
@@ -33,9 +33,30 @@ impl Databases {
         &self.metadata_path
     }
 
+    /// Apply the 90-day rule. `maintain_queue` then releases the queue data.
+    pub fn review_devices(&mut self) {
+        match lifecycle::review_devices(&mut self.directory, &self.queue) {
+            Ok(review) => {
+                tracing::info!(
+                    reminded = review.reminded,
+                    deactivated = review.deactivated,
+                    cleared = review.clear.len(),
+                    "device activity reviewed"
+                );
+                if review.failed > 0 {
+                    tracing::warn!(failed = review.failed, "device activity review incomplete");
+                }
+            }
+            Err(_) => tracing::warn!("device activity review failed"),
+        }
+    }
+
     pub fn maintain_queue(&mut self) {
         if registry::apply_queue_revocations(&self.queue_revocations, &mut self.queue).is_err() {
             tracing::warn!("queue revocation cleanup failed");
+        }
+        if lifecycle::release_cleared_backlogs(&mut self.directory, &mut self.queue).is_err() {
+            tracing::warn!("queue backlog release failed");
         }
         if self.queue.expire_dedup().is_err() {
             tracing::warn!("queue dedup maintenance failed");
@@ -81,6 +102,8 @@ impl Databases {
                 include_str!("../migrations/metadata/005_passkeys.sql"),
                 registry::QUEUE_REVOCATIONS_SCHEMA,
                 include_str!("../migrations/metadata/007_multiple_passkeys.sql"),
+                sovra_sequencer_sqlite::DEPARTING_SCHEMA,
+                sovra_directory_sqlite::ACTIVITY_SCHEMA,
             ],
             None,
         )?;
@@ -102,7 +125,7 @@ impl Databases {
         let queue = open_queue(queue, &queue_path, r2.clone())?;
 
         Ok(Self {
-            _directory: registry::open_directory(Connection::open(&metadata_path)?)
+            directory: registry::open_directory(Connection::open(&metadata_path)?)
                 .map_err(|_| io::Error::other("initialize device directory"))?,
             queue_revocations: Connection::open(&metadata_path)?,
             metadata_path,
@@ -118,19 +141,21 @@ impl Databases {
     /// uploads do not hold up deliveries.
     pub fn gateway_backend(
         &self,
-    ) -> Result<(SqliteQueue, SqliteSequencer, SqliteDirectory), Box<dyn std::error::Error>> {
+    ) -> Result<(SqliteQueue, SqliteSequencer, DirectoryDevices), Box<dyn std::error::Error>> {
         let queue = Connection::open(&self.queue_path)?;
         queue.busy_timeout(BUSY_TIMEOUT)?;
-        let metadata = Connection::open(&self.metadata_path)?;
-        metadata.busy_timeout(BUSY_TIMEOUT)?;
-        let directory = Connection::open(&self.metadata_path)?;
-        directory.busy_timeout(BUSY_TIMEOUT)?;
+        let metadata = || -> rusqlite::Result<Connection> {
+            let connection = Connection::open(&self.metadata_path)?;
+            connection.busy_timeout(BUSY_TIMEOUT)?;
+            Ok(connection)
+        };
+        let directory = registry::open_directory(metadata()?)
+            .map_err(|_| io::Error::other("initialize device directory"))?;
         Ok((
             open_queue(queue, &self.queue_path, self.r2.clone())?,
-            SqliteSequencer::new(metadata, MembershipLimits::default())
+            SqliteSequencer::new(metadata()?, MembershipLimits::default())
                 .map_err(|_| io::Error::other("initialize sequencer"))?,
-            registry::open_directory(directory)
-                .map_err(|_| io::Error::other("initialize device directory"))?,
+            DirectoryDevices::new(directory, metadata()?),
         ))
     }
 }
@@ -771,6 +796,174 @@ mod tests {
                 "passkey_account JOIN passkey_credential USING (account_id)"
             ),
             before
+        );
+    }
+
+    #[test]
+    fn devices_from_before_the_upgrade_start_counting_at_the_first_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("metadata.db");
+        let queue = dir.path().join("queue.db");
+        let old = Connection::open(&meta).unwrap();
+        for schema in [
+            include_str!("../migrations/metadata/001_init.sql"),
+            sovra_sequencer_sqlite::SCHEMA,
+            sovra_sequencer_sqlite::REGISTRY_SCHEMA,
+            sovra_directory_sqlite::SCHEMA,
+            include_str!("../migrations/metadata/005_passkeys.sql"),
+            registry::QUEUE_REVOCATIONS_SCHEMA,
+        ] {
+            old.execute_batch(schema).unwrap();
+        }
+        old.pragma_update(None, "user_version", 6).unwrap();
+        old.execute_batch(
+            "INSERT INTO directory_personas VALUES (randomblob(16), randomblob(16));
+             INSERT INTO directory_device_ids
+                 SELECT randomblob(16), persona_id FROM directory_personas;",
+        )
+        .unwrap();
+        drop(old);
+
+        let mut db = Databases::open(&meta, &queue).unwrap();
+        db.review_devices();
+        let fresh: bool = Connection::open(&meta)
+            .unwrap()
+            .query_row(
+                "SELECT state = 'active' AND last_seen_at >= unixepoch() - 60
+                 FROM device_activity",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(fresh);
+    }
+
+    #[test]
+    fn metadata_v7_upgrade_preserves_passkeys_and_devices_or_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("metadata.db");
+        let queue = dir.path().join("queue.db");
+        metadata_with_passkeys(&meta, 6);
+        let old = Connection::open(&meta).unwrap();
+        old.execute_batch(include_str!(
+            "../migrations/metadata/007_multiple_passkeys.sql"
+        ))
+        .unwrap();
+        old.pragma_update(None, "user_version", 7).unwrap();
+        // The queue already has push data and stays at its own version.
+        let queue_db = Connection::open(&queue).unwrap();
+        for schema in [
+            include_str!("../migrations/queue/001_init.sql"),
+            include_str!("../migrations/queue/002_entries.sql"),
+            include_str!("../migrations/queue/003_cold_handoff.sql"),
+            include_str!("../migrations/queue/004_cold_binding.sql"),
+            include_str!("../migrations/queue/005_push.sql"),
+        ] {
+            queue_db.execute_batch(schema).unwrap();
+        }
+        queue_db
+            .execute_batch(
+                "INSERT INTO queue_cold_binding (singleton, scope) VALUES (1, 'local');
+                 INSERT INTO push_subscription (device, endpoint) VALUES (zeroblob(16), 'x');",
+            )
+            .unwrap();
+        let queue_is_unchanged = || {
+            assert_eq!(pragma_i64(&queue, "user_version"), 5);
+            let subscriptions: i64 = queue_db
+                .query_row("SELECT count(*) FROM push_subscription", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(subscriptions, 1);
+        };
+        // The first account has a second passkey and owns a persona with two
+        // devices; one is in a group, the other awaits queue cleanup.
+        old.execute_batch(
+            "INSERT INTO passkey_credential
+                 SELECT X'63', randomblob(16), account_id, '{\"n\":99}', 1700000000
+                 FROM passkey_account ORDER BY login_id LIMIT 1;
+             INSERT INTO directory_personas
+                 SELECT zeroblob(16), account_id
+                 FROM passkey_account ORDER BY login_id LIMIT 1;
+             INSERT INTO directory_device_ids VALUES
+                 (X'00000000000000000000000000000001', zeroblob(16)),
+                 (X'00000000000000000000000000000002', zeroblob(16));
+             INSERT INTO directory_events VALUES (zeroblob(16), zeroblob(8), X'01');
+             INSERT INTO directory_packages VALUES
+                 (X'00000000000000000000000000000001', zeroblob(16), 1, X'02', zeroblob(64));
+             INSERT INTO sequencer_registered_leaves VALUES
+                 (X'00000000000000000000000000000001', 0);
+             INSERT INTO groups VALUES (zeroblob(16), 42);
+             INSERT INTO group_leaves VALUES
+                 (zeroblob(16), X'00000000000000000000000000000001', 0);
+             INSERT INTO queue_revocations (device_id) VALUES
+                 (X'00000000000000000000000000000002');",
+        )
+        .unwrap();
+        let contents = || {
+            [
+                "passkey_account",
+                "passkey_credential",
+                "directory_personas",
+                "directory_device_ids",
+                "directory_events",
+                "directory_packages",
+                "sequencer_registered_leaves",
+                "groups",
+                "group_leaves",
+                "queue_revocations",
+            ]
+            .map(|table| {
+                let mut statement = old
+                    .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
+                    .unwrap();
+                let columns = statement.column_count();
+                let rows = statement
+                    .query_map([], |row| {
+                        (0..columns)
+                            .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert!(!rows.is_empty(), "{table}");
+                (table, rows)
+            })
+        };
+        let count = |sql: &str| old.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        let before = contents();
+
+        // Version 9 fails after version 8 was applied: both are undone.
+        old.execute_batch("CREATE TABLE device_reminders_by_device (x INTEGER)")
+            .unwrap();
+        assert!(Databases::open(&meta, &queue).is_err());
+        assert_eq!(pragma_i64(&meta, "user_version"), 7);
+        queue_is_unchanged();
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM sqlite_schema
+                 WHERE name IN ('group_departing_leaves', 'device_activity')"
+            ),
+            0
+        );
+        assert_eq!(contents(), before);
+        old.execute_batch("DROP TABLE device_reminders_by_device")
+            .unwrap();
+
+        let mut db = Databases::open(&meta, &queue).unwrap();
+        assert_eq!(pragma_i64(&meta, "user_version"), 9);
+        queue_is_unchanged();
+        assert_eq!(contents(), before);
+        assert_eq!(count("SELECT count(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(count("SELECT count(*) FROM group_departing_leaves"), 0);
+        db.review_devices();
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM device_activity
+                 WHERE state = 'active' AND last_seen_at >= unixepoch() - 60"
+            ),
+            2
         );
     }
 

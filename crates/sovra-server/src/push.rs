@@ -347,6 +347,87 @@ mod tests {
         );
     }
 
+    /// The last active device loses its backlog but stays a member. A release
+    /// may stop before or after the position it was last woken for.
+    #[test]
+    fn a_backlog_release_keeps_push_data_and_neither_repeats_nor_drops_a_wake() {
+        use sovra_protocol::{Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
+        use sovra_queue::Queue;
+
+        struct Count(AtomicUsize);
+        impl PushProvider for Count {
+            fn wake(&self, _: DeviceId) -> Result<(), PortError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let uri = "file:push-release?mode=memory&cache=shared";
+        let store = Store::new(migrate(Connection::open(uri).unwrap()));
+        let connection = Connection::open(uri).unwrap();
+        let mut queue = sovra_queue_sqlite::SqliteQueue::from_connection(connection, 4).unwrap();
+        let (group, sender, device) = (GroupId(1), DeviceId(1), DeviceId(2));
+        for member in [sender, device] {
+            queue.add_member(group, member).unwrap();
+        }
+        let url = "https://fcm.googleapis.com/send/test";
+        let reminder = PushCommand::Schedule {
+            at: i64::MAX as u64,
+            ciphertext: vec![0],
+        };
+        for command in [PushCommand::Subscribe(url.into()), reminder] {
+            store.apply(device, command).unwrap();
+        }
+        let packet = |id| Envelope {
+            id: MessageId(id),
+            group,
+            sender,
+            epoch: Epoch(0),
+            kind: EnvelopeKind::Application,
+            ciphertext: vec![0],
+        };
+        let provider = Count(AtomicUsize::new(0));
+        let mut now = 0;
+        // Passes are too far apart to coalesce.
+        let mut wakes = || {
+            for _ in 0..2 {
+                now += 10;
+                store
+                    .tick(&TestClock(now), &provider, |_| Some(false))
+                    .unwrap();
+            }
+            provider.0.load(Ordering::Relaxed)
+        };
+
+        queue.append(packet(1)).unwrap();
+        queue.append(packet(2)).unwrap();
+        assert_eq!(wakes(), 1);
+        // Woken for 2, released to 1: message 2 waits but was announced.
+        queue.release_backlog(group, device, Seq(1)).unwrap();
+        assert_eq!(wakes(), 1);
+        queue.release_backlog(group, device, Seq(2)).unwrap();
+        assert_eq!(wakes(), 1);
+        // Released past the last wake: only message 4 is news.
+        queue.append(packet(3)).unwrap();
+        queue.append(packet(4)).unwrap();
+        queue.release_backlog(group, device, Seq(3)).unwrap();
+        assert_eq!(wakes(), 2);
+        // Everything released before a wake: nothing to announce.
+        queue.append(packet(5)).unwrap();
+        queue.release_backlog(group, device, Seq(5)).unwrap();
+        assert_eq!(wakes(), 2);
+        queue.append(packet(6)).unwrap();
+        assert_eq!(wakes(), 3);
+
+        assert_eq!(store.endpoint(device).unwrap().as_deref(), Some(url));
+        let reminders: i64 = store
+            .db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM push_reminder", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(reminders, 1);
+    }
+
     #[test]
     fn provider_backoff_is_persistent_and_endpoint_transfer_is_exclusive() {
         let store = Store::new(migrate(Connection::open_in_memory().unwrap()));

@@ -1,18 +1,23 @@
 //! The SQLite device directory. Callers supply an account from verified authentication.
 
+mod activity;
 mod evidence;
 
 use std::collections::BTreeSet;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, TransactionBehavior};
 pub use sovra_directory::DirectoryError;
 use sovra_directory::{
     AccountId, Device, DeviceEvent, Directory, Enrollment, FallbackRotation, KeyPackage, LeafError,
     LogPosition, PackageKind, PersonaBootstrap, PersonaId, Requester, Revocation, StoredPackage,
 };
+use sovra_ports::{Clock, SystemClock};
 use sovra_protocol::DeviceId;
 
+pub use activity::{ClearedBacklog, Reminder, Review};
+
 pub const SCHEMA: &str = include_str!("../migrations/004_directory.sql");
+pub const ACTIVITY_SCHEMA: &str = include_str!("../migrations/009_device_activity.sql");
 
 /// Other metadata that must change in the same transaction as a device record.
 /// An error rolls the whole operation back.
@@ -22,6 +27,15 @@ pub struct DeviceHooks {
     pub validate_leaf: fn(Device, &KeyPackage) -> Result<(), LeafError>,
     pub enrolled: fn(&Connection, DeviceId) -> Result<(), DirectoryError>,
     pub revoked: fn(&Connection, DeviceId) -> Result<(), DirectoryError>,
+    /// The device passed its inactivity limit (ADR-0002).
+    pub deactivated: fn(&Connection, DeviceId) -> Result<(), DirectoryError>,
+}
+
+/// A device that has not been revoked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KnownDevice {
+    Active(AccountId, Device),
+    Deactivated(AccountId, Device),
 }
 
 fn no_hook(_: &Connection, _: DeviceId) -> Result<(), DirectoryError> {
@@ -31,6 +45,7 @@ fn no_hook(_: &Connection, _: DeviceId) -> Result<(), DirectoryError> {
 pub struct SqliteDirectory {
     connection: Connection,
     hooks: DeviceHooks,
+    clock: Box<dyn Clock>,
 }
 
 impl SqliteDirectory {
@@ -39,7 +54,7 @@ impl SqliteDirectory {
             sql(connection.pragma_query_value(None, "application_id", |row| row.get(0)))?;
         let version: i32 =
             sql(connection.pragma_query_value(None, "user_version", |row| row.get(0)))?;
-        if role != 0x5356_4D44 || !matches!(version, 4..=7) {
+        if role != 0x5356_4D44 || version != 9 {
             return Err(DirectoryError);
         }
         sql(connection.pragma_update(None, "foreign_keys", true))?;
@@ -49,12 +64,20 @@ impl SqliteDirectory {
                 validate_leaf: |_, _| Ok(()),
                 enrolled: no_hook,
                 revoked: no_hook,
+                deactivated: no_hook,
             },
+            clock: Box::new(SystemClock),
         })
     }
 
     pub fn with_hooks(mut self, hooks: DeviceHooks) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    /// Replace the time source for last contact and the 90-day rule.
+    pub fn with_clock(mut self, clock: impl Clock + 'static) -> Self {
+        self.clock = Box::new(clock);
         self
     }
 
@@ -73,6 +96,7 @@ impl SqliteDirectory {
         let mut directory = Directory::default();
         directory.register_first_device(account, bootstrap, device, signature)?;
         let hooks = self.hooks;
+        let now = self.now()?;
         self.write(|db| {
             sql(db.execute(
                 "INSERT INTO directory_personas (persona_id, account_id) VALUES (?1, ?2)",
@@ -80,6 +104,7 @@ impl SqliteDirectory {
             ))?;
             add_device(db, persona, device.id)?;
             append_evidence(db, &directory, persona)?;
+            activity::record_contact(db, device.id, now)?;
             (hooks.enrolled)(db, device.id)
         })
     }
@@ -95,30 +120,25 @@ impl SqliteDirectory {
         directory.next_log_position(account, persona)
     }
 
-    /// The device's signing key and owning account from the latest committed
-    /// records, after replaying the persona's signed log. `None` for an
-    /// unknown or revoked device.
-    pub fn active_device(
-        &self,
-        device: DeviceId,
-    ) -> Result<Option<(AccountId, Device)>, DirectoryError> {
+    /// The device's signing key, owning account and status from the latest
+    /// committed records, after replaying the persona's signed log. `None` for
+    /// an unknown or revoked device.
+    pub fn find_device(&self, device: DeviceId) -> Result<Option<KnownDevice>, DirectoryError> {
         let tx = sql(self.connection.unchecked_transaction())?;
-        let persona = sql(tx
-            .query_row(
-                "SELECT persona_id FROM directory_device_ids WHERE device_id = ?1",
-                [device.0.to_be_bytes()],
-                |row| row.get::<_, [u8; 16]>(0),
-            )
-            .optional())?;
-        let Some(persona) = persona.map(|id| PersonaId(u128::from_be_bytes(id))) else {
+        let Some(persona) = activity::persona_of(&tx, device)? else {
             return Ok(None);
         };
         let mut directory = Directory::default();
         load_persona(&tx, &mut directory, persona)?;
-        Ok(directory
+        let account = directory.owner(persona).ok_or(DirectoryError)?;
+        let active = directory
             .device(persona, device)
-            .zip(directory.owner(persona))
-            .map(|(device, account)| (account, device)))
+            .map(|found| KnownDevice::Active(account, found));
+        Ok(active.or_else(|| {
+            directory
+                .deactivated_device(persona, device)
+                .map(|found| KnownDevice::Deactivated(account, found))
+        }))
     }
 
     pub fn device_log(&self, persona: PersonaId) -> Result<Vec<DeviceEvent>, DirectoryError> {
@@ -135,12 +155,19 @@ impl SqliteDirectory {
         enrollment: Enrollment,
     ) -> Result<(), DirectoryError> {
         let hooks = self.hooks;
+        let now = self.now()?;
         self.write(|db| {
             let mut directory = Directory::default();
             load_persona(db, &mut directory, persona)?;
             directory.enroll_device(account, persona, enrollment)?;
             add_device(db, persona, enrollment.device.id)?;
             append_evidence(db, &directory, persona)?;
+            activity::record_contact(db, enrollment.device.id, now)?;
+            // The signature covers the current log position, so the approver
+            // is online even if it has not opened a gateway connection.
+            if let Some(approval) = enrollment.approval {
+                activity::record_contact(db, approval.approver_device_id, now)?;
+            }
             (hooks.enrolled)(db, enrollment.device.id)
         })
     }
@@ -152,11 +179,14 @@ impl SqliteDirectory {
         revocation: Revocation,
     ) -> Result<(), DirectoryError> {
         let hooks = self.hooks;
+        let now = self.now()?;
         self.write(|db| {
             let mut directory = Directory::default();
             load_persona(db, &mut directory, persona)?;
             directory.revoke_device(account, persona, revocation)?;
             append_evidence(db, &directory, persona)?;
+            activity::record_contact(db, revocation.revoker, now)?;
+            activity::close(db, revocation.device, "revoked")?;
             sql(db.execute(
                 "UPDATE directory_packages SET payload = NULL, signature = NULL
                  WHERE device_id = ?1 AND payload IS NOT NULL",
@@ -232,6 +262,7 @@ impl SqliteDirectory {
         package: KeyPackage,
     ) -> Result<(), DirectoryError> {
         let validate = self.hooks.validate_leaf;
+        let now = self.now()?;
         self.write(|db| {
             let mut directory = Directory::default();
             load_persona(db, &mut directory, persona)?;
@@ -244,6 +275,7 @@ impl SqliteDirectory {
             )?;
             directory.rotate_fallback(account, persona, rotation, package.clone())?;
             append_evidence(db, &directory, persona)?;
+            activity::record_contact(db, rotation.device, now)?;
             validate(
                 directory
                     .device(persona, rotation.device)
@@ -307,7 +339,11 @@ fn load_persona(
     if actual != expected {
         return Err(DirectoryError);
     }
-    directory.restore_persona(AccountId(u128::from_be_bytes(account)), persona, &events)
+    directory.restore_persona(AccountId(u128::from_be_bytes(account)), persona, &events)?;
+    for device in activity::deactivated(db, persona)? {
+        directory.deactivate_device(persona, device)?;
+    }
+    Ok(())
 }
 
 fn load_packages(

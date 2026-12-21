@@ -70,6 +70,43 @@ fn deactivation_releases_backlog_only_for_the_deactivated_device() {
 }
 
 #[test]
+fn a_repeated_backlog_release_stops_at_its_recorded_position() {
+    let mut q = setup(Connection::open_in_memory().unwrap());
+    assert_eq!(q.backlog(B), Ok(vec![]));
+    q.append(packet(1, EnvelopeKind::Application)).unwrap();
+    let recorded = Backlog {
+        group: GROUP,
+        upto: Seq(1),
+        handshake: false,
+    };
+    assert_eq!(q.backlog(B), Ok(vec![recorded]));
+    // The sender's own entries are not waiting for it.
+    assert_eq!(q.backlog(A), Ok(vec![]));
+
+    let later = packet(2, EnvelopeKind::Handshake);
+    q.append(later.clone()).unwrap();
+    for _ in 0..2 {
+        q.release_backlog(GROUP, B, recorded.upto).unwrap();
+        assert_eq!(q.pending(GROUP, B, 10).unwrap(), [(Seq(2), later.clone())]);
+    }
+    assert_eq!(q.pending(GROUP, C, 10).unwrap().len(), 2);
+    assert_eq!(
+        q.backlog(B),
+        Ok(vec![Backlog {
+            group: GROUP,
+            upto: Seq(2),
+            handshake: true
+        }])
+    );
+    q.release_backlog(GROUP, B, Seq(2)).unwrap();
+    q.release_backlog(GROUP, C, Seq(2)).unwrap();
+    assert_eq!(payload_count(&q), 0);
+    // The device is still a member.
+    q.append(packet(3, EnvelopeKind::Application)).unwrap();
+    assert_eq!(q.pending(GROUP, B, 10).unwrap().len(), 1);
+}
+
+#[test]
 fn append_failure_rolls_back_head_and_message_id() {
     let mut q = setup(Connection::open_in_memory().unwrap());
     q.connection

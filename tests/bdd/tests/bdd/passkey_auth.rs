@@ -126,12 +126,15 @@ impl Client {
             .pragma_update(None, "user_version", sovra_server::METADATA_SCHEMA_VERSION)
             .unwrap();
         for schema in [
+            sovra_sequencer_sqlite::SCHEMA,
             sovra_sequencer_sqlite::REGISTRY_SCHEMA,
             sovra_directory_sqlite::SCHEMA,
             sovra_server::registry::QUEUE_REVOCATIONS_SCHEMA,
             include_str!(
                 "../../../../crates/sovra-server/migrations/metadata/007_multiple_passkeys.sql"
             ),
+            sovra_sequencer_sqlite::DEPARTING_SCHEMA,
+            sovra_directory_sqlite::ACTIVITY_SCHEMA,
         ] {
             connection.execute_batch(schema).unwrap();
         }

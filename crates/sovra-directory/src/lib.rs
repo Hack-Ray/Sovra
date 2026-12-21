@@ -1,7 +1,11 @@
+pub mod activity;
 mod device_log;
 mod packages;
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use sovra_protocol::DeviceId;
@@ -67,6 +71,19 @@ struct Persona {
     owner: AccountId,
     root: Device,
     log: DeviceLog,
+    /// Server-side status (ADR-0002). It is not in the signed log, so clients
+    /// cannot derive it from the evidence.
+    deactivated: BTreeSet<DeviceId>,
+}
+
+impl Persona {
+    /// A device that may still act: unrevoked in the signed log and not
+    /// deactivated.
+    fn active(&self, device: DeviceId) -> Option<Device> {
+        self.log
+            .active(device)
+            .filter(|device| !self.deactivated.contains(&device.id))
+    }
 }
 
 /// Reference directory for one process. Account IDs must come from verified
@@ -118,6 +135,7 @@ impl Directory {
                 owner: account,
                 root: initial.device,
                 log,
+                deactivated: BTreeSet::new(),
             },
         );
         Ok(())
@@ -130,8 +148,9 @@ impl Directory {
         device: DeviceId,
         records: impl IntoIterator<Item = StoredPackage>,
     ) -> Result<(), DirectoryError> {
-        let log = &self.personas.get(&persona).ok_or(DirectoryError)?.log;
-        if log.active(device).is_none() || self.packages.contains_key(&device) {
+        let entry = self.personas.get(&persona).ok_or(DirectoryError)?;
+        let log = &entry.log;
+        if entry.active(device).is_none() || self.packages.contains_key(&device) {
             return Err(DirectoryError);
         }
         let mut stock = Packages::default();
@@ -189,6 +208,7 @@ impl Directory {
                 owner: account,
                 root: device,
                 log,
+                deactivated: BTreeSet::new(),
             },
         );
         self.device_personas.insert(device.id, persona);
@@ -223,6 +243,12 @@ impl Directory {
             .filter(|record| record.owner == account)
             .ok_or(DirectoryError)?;
 
+        if record
+            .approval
+            .is_some_and(|approval| persona_record.active(approval.approver_device_id).is_none())
+        {
+            return Err(DirectoryError);
+        }
         // Verify the signed evidence before checking global device ID reuse.
         persona_record.log.verify_enrollment(
             persona,
@@ -250,10 +276,37 @@ impl Directory {
             .filter(|record| record.owner == account)
             .ok_or(DirectoryError)?;
         persona_record
+            .active(record.revoker)
+            .ok_or(DirectoryError)?;
+        persona_record
             .log
             .apply(persona, persona_record.root, DeviceEvent::RevokedV2(record))?;
         self.packages.remove(&record.device);
         Ok(())
+    }
+
+    /// Mark a device deactivated after its inactivity period (ADR-0002). The
+    /// signed log is unchanged: only a device can sign a revocation. The
+    /// device can still be revoked, and it never becomes active again.
+    pub fn deactivate_device(
+        &mut self,
+        persona: PersonaId,
+        device: DeviceId,
+    ) -> Result<(), DirectoryError> {
+        let entry = self.personas.get_mut(&persona).ok_or(DirectoryError)?;
+        entry.log.active(device).ok_or(DirectoryError)?;
+        entry.deactivated.insert(device);
+        self.packages.remove(&device);
+        Ok(())
+    }
+
+    /// A deactivated device that has not been revoked.
+    pub fn deactivated_device(&self, persona: PersonaId, device: DeviceId) -> Option<Device> {
+        let entry = self.personas.get(&persona)?;
+        entry
+            .log
+            .active(device)
+            .filter(|device| entry.deactivated.contains(&device.id))
     }
 
     pub fn device_log(&self, persona: PersonaId) -> Result<&[DeviceEvent], DirectoryError> {
@@ -270,7 +323,7 @@ impl Directory {
     }
 
     pub fn device(&self, persona: PersonaId, device: DeviceId) -> Option<Device> {
-        self.personas.get(&persona)?.log.active(device)
+        self.personas.get(&persona)?.active(device)
     }
 
     pub fn upload_key_package(
@@ -282,7 +335,6 @@ impl Directory {
     ) -> Result<(), DirectoryError> {
         let target = self
             .owned(account, persona)?
-            .log
             .active(device)
             .ok_or(DirectoryError)?;
         package.verify_signature(persona, target)?;
@@ -312,7 +364,7 @@ impl Directory {
             .get_mut(&persona)
             .filter(|entry| entry.owner == account)
             .ok_or(DirectoryError)?;
-        let signer = entry.log.active(rotation.device).ok_or(DirectoryError)?;
+        let signer = entry.active(rotation.device).ok_or(DirectoryError)?;
         package.verify_signature(persona, signer)?;
         let stock = self.packages.get_mut(&signer.id).ok_or(DirectoryError)?;
         if !rotation.matches(&package) || !stock.can_rotate(rotation.old_id, package.id) {

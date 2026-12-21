@@ -489,7 +489,6 @@ async fn limit_holds(world: &mut PasskeyWorld) {
 async fn write_together(world: &mut PasskeyWorld) {
     let client = world.client.as_mut().unwrap();
     let setup = rusqlite::Connection::open(&client.metadata).unwrap();
-    setup.execute_batch(sovra_sequencer_sqlite::SCHEMA).unwrap();
     let mode: String = setup
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
         .unwrap();

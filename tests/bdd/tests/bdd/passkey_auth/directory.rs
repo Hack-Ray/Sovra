@@ -619,7 +619,7 @@ fn connect(
 
 #[then("已核准的裝置以目前的 passkey 工作階段通過 gateway 挑戰並收到同角色裝置的訊息")]
 async fn gateway_accepts_approved(world: &mut PasskeyWorld) {
-    use sovra_gateway::{Accounts, Devices};
+    use sovra_gateway::{Accounts, DeviceStatus, Devices};
     use sovra_ports::server::Frame;
     use sovra_queue::Queue;
     use sovra_sequencer::{Leaf, LeafKind, Sequencer};
@@ -630,11 +630,16 @@ async fn gateway_accepts_approved(world: &mut PasskeyWorld) {
         rusqlite::Connection::open(&client.metadata).unwrap(),
     )
     .unwrap();
-    let mut devices = DirectoryDevices(directory);
+    let mut devices = DirectoryDevices::new(
+        directory,
+        rusqlite::Connection::open(&client.metadata).unwrap(),
+    );
     let accounts = PasskeyAccounts(client.sessions.clone());
     // The account from the passkey session and the directory owner agree,
     // byte for byte.
-    let owner = devices.active(device(2).id).unwrap().unwrap();
+    let Some(DeviceStatus::Active(owner)) = devices.status(device(2).id).unwrap() else {
+        panic!("the approved device is active");
+    };
     assert_eq!(owner.signing_key, device(2).signing_key);
     assert_eq!(
         accounts.account(&session_token(client)),
@@ -718,11 +723,11 @@ async fn gateway_rejects_revoked(world: &mut PasskeyWorld) {
 
     let client = world.client.as_ref().unwrap();
     let harness = world.gateway.as_mut().unwrap();
-    assert_eq!(harness.core.devices().active(device(2).id), Ok(None));
+    assert_eq!(harness.core.devices().status(device(2).id), Ok(None));
     assert!(harness
         .core
         .devices()
-        .active(device(1).id)
+        .status(device(1).id)
         .unwrap()
         .is_some());
 

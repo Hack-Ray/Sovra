@@ -6,7 +6,9 @@ use sovra_protocol::{DeviceId, Epoch, GroupId};
 use sovra_sequencer::{
     CommitError, InMemorySequencer, Leaf, LeafKind, MembershipChange, MembershipLimits, Sequencer,
 };
-use sovra_sequencer_sqlite::{provision_registered_leaf, SqliteSequencer, REGISTRY_SCHEMA, SCHEMA};
+use sovra_sequencer_sqlite::{
+    provision_registered_leaf, SqliteSequencer, DEPARTING_SCHEMA, REGISTRY_SCHEMA, SCHEMA,
+};
 
 #[derive(cucumber::World, Default)]
 pub struct ScenarioWorld {
@@ -66,6 +68,7 @@ fn select_backend(world: &mut ScenarioWorld, backend: String) {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(SCHEMA).unwrap();
         connection.execute_batch(REGISTRY_SCHEMA).unwrap();
+        connection.execute_batch(DEPARTING_SCHEMA).unwrap();
         for leaf in registered {
             provision_registered_leaf(&connection, leaf).unwrap();
         }
@@ -94,6 +97,7 @@ fn shared_group(world: &mut ScenarioWorld) {
     first.pragma_update(None, "journal_mode", "WAL").unwrap();
     first.execute_batch(SCHEMA).unwrap();
     first.execute_batch(REGISTRY_SCHEMA).unwrap();
+    first.execute_batch(DEPARTING_SCHEMA).unwrap();
     for device in ['A', 'B'] {
         provision_registered_leaf(&first, leaf(device)).unwrap();
     }

@@ -3,7 +3,14 @@ mod cold_storage;
 mod database;
 mod r2;
 
-use std::{env, net::SocketAddr, path::PathBuf, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    env,
+    net::SocketAddr,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{http::StatusCode, routing::get, Router};
 use database::Databases;
@@ -12,16 +19,19 @@ use sovra_gateway::{Gateway, Limits};
 use sovra_ports::SystemClock;
 use sovra_server::{
     auth,
-    gateway::{
-        directory::{DirectoryDevices, PasskeyAccounts},
-        websocket, Driver, Settings,
-    },
+    gateway::{directory::PasskeyAccounts, websocket, Driver, Settings},
     push::{Store, Vapid, WebPush},
 };
 use tokio::net::TcpListener;
 
 /// Upgraded sockets waiting for the gateway; more answer 503 before upgrading.
 const GATEWAY_BACKLOG: usize = 64;
+
+/// The inactivity review runs hourly. The first one waits, so that devices
+/// can reconnect after an outage. This may be their only grace period: time
+/// the server was down counts as absence and toward the final reminder's day.
+const REVIEW_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const FIRST_REVIEW: Duration = Duration::from_secs(10 * 60);
 
 struct Config {
     listen: SocketAddr,
@@ -81,13 +91,13 @@ async fn run() -> Result<(), &'static str> {
     let (router, gateway) = match config.webauthn {
         Some(webauthn) => {
             let (auth, sessions) = auth::router_with_sessions(webauthn, databases.metadata_path())?;
-            let (queue, sequencer, directory) = databases
+            let (queue, sequencer, devices) = databases
                 .gateway_backend()
                 .map_err(|_| "open gateway storage")?;
             let mut gateway = Gateway::new(
                 queue,
                 sequencer,
-                DirectoryDevices(directory),
+                devices,
                 PasskeyAccounts(sessions),
                 Limits::default(),
             );
@@ -123,17 +133,15 @@ async fn run() -> Result<(), &'static str> {
                 });
             }
             let (socket, transport) = websocket::websocket(GATEWAY_BACKLOG);
-            (
-                router.merge(auth).merge(socket),
-                Some(driver.serve(transport)),
-            )
+            (router.merge(auth).merge(socket), Some((driver, transport)))
         }
         None => (router, None),
     };
+    let reviewer = gateway.as_ref().map(|(driver, _)| driver.clone());
     let gateway = async {
         match gateway {
-            Some(serve) => {
-                serve.await;
+            Some((driver, transport)) => {
+                driver.serve(transport).await;
                 Err("gateway listener")
             }
             None => std::future::pending().await,
@@ -151,14 +159,29 @@ async fn run() -> Result<(), &'static str> {
     let maintenance = async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_review = Instant::now() + FIRST_REVIEW;
         loop {
             interval.tick().await;
+            // Without a gateway no device can make contact, so nobody is
+            // away. Live connections are recorded before the review; if that
+            // fails, the next tick tries again.
+            let review = match &reviewer {
+                Some(driver) if Instant::now() >= next_review => driver.refresh().await,
+                _ => false,
+            };
             databases = tokio::task::spawn_blocking(move || {
+                if review {
+                    databases.review_devices();
+                }
                 databases.maintain_queue();
                 databases
             })
             .await
             .map_err(|_| "queue maintenance task")?;
+            if let (true, Some(driver)) = (review, &reviewer) {
+                next_review = Instant::now() + REVIEW_INTERVAL;
+                driver.refresh().await;
+            }
         }
     };
     tokio::select! {
