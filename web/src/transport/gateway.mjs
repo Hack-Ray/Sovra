@@ -1,5 +1,9 @@
 // Transport spike. Authentication and durable envelope storage stay with the caller.
-const limit = 1024 * 1024;
+const sendLimit = 1024 * 1024;
+// The server adds delivery metadata to the original envelope.
+const receiveLimit = sendLimit + 256;
+// Default gateway window of 256 deliveries, plus replies and control frames.
+const socketBufferFrames = 512;
 const encoder = new TextEncoder();
 
 async function* frames(stream) {
@@ -21,7 +25,7 @@ async function* frames(stream) {
         offset = 0;
         if (buffer === prefix) {
           const size = new DataView(prefix.buffer).getUint32(0);
-          if (!size || size > limit) throw Error("invalid frame length");
+          if (!size || size > receiveLimit) throw Error("invalid frame length");
           buffer = new Uint8Array(size);
         } else {
           yield decoder.decode(buffer);
@@ -46,7 +50,7 @@ async function openQuic(transport) {
     incoming: frames(value.readable),
     async send(frame) {
       const data = encoder.encode(JSON.stringify(frame));
-      if (data.length > limit) throw Error("frame too large");
+      if (data.length > sendLimit) throw Error("frame too large");
       const packet = new Uint8Array(data.length + 4);
       new DataView(packet.buffer).setUint32(0, data.length);
       packet.set(data, 4);
@@ -56,13 +60,26 @@ async function openQuic(transport) {
   };
 }
 
+async function* socketFrames(stream) {
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      yield value;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function openSocket(url) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
     const incoming = new ReadableStream({
       start(controller) {
         socket.onmessage = ({ data }) => {
-          if (typeof data !== "string" || data.length > limit || controller.desiredSize <= 0) {
+          if (typeof data !== "string" || data.length > receiveLimit || controller.desiredSize <= 0) {
             socket.close();
             return;
           }
@@ -74,13 +91,13 @@ function openSocket(url) {
         };
         socket.onerror = () => reject(Error("WebSocket unavailable"));
       }
-    }, { highWaterMark: 64 });
+    }, { highWaterMark: socketBufferFrames });
     socket.onopen = () => resolve({
       kind: "websocket",
-      incoming,
+      incoming: socketFrames(incoming),
       async send(frame) {
         const data = JSON.stringify(frame);
-        if (socket.readyState !== 1 || encoder.encode(data).length > limit) {
+        if (socket.readyState !== 1 || encoder.encode(data).length > sendLimit) {
           throw Error("WebSocket send unavailable");
         }
         socket.send(data);

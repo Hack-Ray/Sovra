@@ -18,7 +18,7 @@
 
 Quinn 負責 QUIC，`wtransport-proto` 處理 SETTINGS、QPACK 和 CONNECT。先把 `webtransport-h3` 映射為套件接受的 `webtransport`，再驗證 CONNECT、HTTPS、來源和路徑。此次僅驗證兩個 token，未涵蓋 draft-15 所有協商細節。
 
-每條 QUIC 連線一個 session。伺服器開一條可靠的雙向 stream 傳送挑戰。每個訊框用四個位元組的大端序長度接 UTF-8 JSON，最大 1 MiB。JSON 與 [WebSocket](gateway.md) 相同。附件 stream、datagram 及 HTTP/3 通用路由不在本次驗證內。
+每條 QUIC 連線一個 session。伺服器開一條可靠的雙向 stream 傳送挑戰。每個訊框用四個位元組的大端序長度接 UTF-8 JSON，用戶端送入上限 1 MiB，伺服器送出的遞送訊框額外保留 256 位元組給中繼資料。JSON 與 [WebSocket](gateway.md) 相同。伺服器限制 QUIC stream 數、流量視窗及 datagram 緩衝，並每十秒維持閒置連線。附件 stream、datagram 應用及 HTTP/3 通用路由仍待驗證。
 
 ## 瀏覽器端
 
@@ -29,5 +29,5 @@ Quinn 負責 QUIC，`wtransport-proto` 處理 SETTINGS、QPACK 和 CONNECT。先
 ## 重現驗證
 
 - `cargo test -p sovra-server both_tokens_exchange_frames_across_udp_rebinding --locked` 在 localhost 用兩種 token 交握，換 UDP socket 前後都收送訊框。
-- `cargo test -p sovra-bdd --test bdd --locked` 需要 Node.js 24。三個情境以瀏覽器 API 替身執行實際的 JS adapter。另跑 `node web/tests/transport/fallback.mjs failed` 驗證立即退回。
+- `cargo test -p sovra-bdd --test bdd --locked` 需要 Node.js 24。四個情境以瀏覽器 API 替身執行實際的 JS adapter。另跑 `node web/tests/transport/fallback.mjs failed` 驗證立即退回。
 - 在受控測試站分別開放 UDP、讓 UDP 無回應與切換網路。逐次只記錄瀏覽器版本、連線類型、耗時、是否收到挑戰與退回原因。切網後以確認過的游標查核後續序號。使用直連及已授權的 Cloudflare 測試來源分開統計。代理支援需以實際的 WebTransport 成功連線判定。

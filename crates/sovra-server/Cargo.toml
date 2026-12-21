@@ -31,7 +31,8 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["serde", "v4"] }
-webauthn-rs = "=0.5.5"
+webauthn-rs = { version = "=0.5.5", features = ["conditional-ui"] }
+webauthn-rs-proto = "=0.5.5"
 
 [dev-dependencies]
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }

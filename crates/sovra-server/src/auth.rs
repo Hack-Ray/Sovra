@@ -15,12 +15,17 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use webauthn_rs::prelude::*;
+use webauthn_rs::{
+    fake::{FakePasskeyDistribution, WebauthnFakeCredentialGenerator},
+    prelude::*,
+};
+use webauthn_rs_proto::{AllowCredentials, ResidentKeyRequirement};
 
 mod directory;
+mod passkeys;
 mod rate_limit;
 
 use rate_limit::{Gate, Limiter, Quota};
@@ -29,6 +34,7 @@ const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 const SESSION_TTL: Duration = Duration::from_secs(900);
 const MAX_CHALLENGES: usize = 1_024;
 const MAX_SESSIONS: usize = 1_024;
+const MAX_PASSKEYS_PER_ACCOUNT: usize = 10;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 // Each ceremony is two requests (start, finish). The global quotas keep the
@@ -47,6 +53,15 @@ const LOGIN_PER_SOURCE: Quota = Quota {
     window: Duration::from_secs(60),
 };
 const LOGIN_GLOBAL: Quota = Quota {
+    requests: 300,
+    window: Duration::from_secs(60),
+};
+// Listing, adding and removing passkeys, all with a session.
+const MANAGE_PER_SOURCE: Quota = Quota {
+    requests: 30,
+    window: Duration::from_secs(60),
+};
+const MANAGE_GLOBAL: Quota = Quota {
     requests: 300,
     window: Duration::from_secs(60),
 };
@@ -138,7 +153,7 @@ impl Sessions {
     /// The account behind an unexpired session token.
     pub fn account(&self, token: Uuid) -> Option<[u8; 16]> {
         let service = self.0.lock().ok()?;
-        service.authenticate(token).ok()
+        service.authenticate(token).ok().map(|owner| owner.account)
     }
 }
 
@@ -159,14 +174,25 @@ impl Auth {
             return Err(error);
         }
         connection
-            .prepare("SELECT login_id, account_id, credential_id, credential FROM passkey_account")
+            .prepare("SELECT login_id, account_id FROM passkey_account")
             .map_err(|_| error)?;
+        connection
+            .prepare(
+                "SELECT credential_id, passkey_id, account_id, credential, created_at
+                 FROM passkey_credential",
+            )
+            .map_err(|_| error)?;
+        let decoys = WebauthnFakeCredentialGenerator::<FakePasskeyDistribution>::new_hmac_key()
+            .and_then(|key| WebauthnFakeCredentialGenerator::new(&key))
+            .map_err(|_| "prepare passkey login")?;
         Ok(Self {
             service: Arc::new(Mutex::new(Service {
                 directory: directory::Directory::open(metadata).map_err(|_| error)?,
                 webauthn: config.webauthn,
                 connection,
+                decoys,
                 registrations: Expiring::new(MAX_CHALLENGES, CHALLENGE_TTL),
+                additions: Expiring::new(MAX_CHALLENGES, CHALLENGE_TTL),
                 logins: Expiring::new(MAX_CHALLENGES, CHALLENGE_TTL),
                 sessions: Expiring::new(MAX_SESSIONS, SESSION_TTL),
             })),
@@ -198,6 +224,12 @@ fn routes(auth: Auth) -> Router {
         ));
     Router::new()
         .route("/auth/session", get(session).delete(logout))
+        .merge(
+            passkeys::routes().route_layer(middleware::from_fn_with_state(
+                gate(MANAGE_PER_SOURCE, MANAGE_GLOBAL),
+                rate_limit::limit,
+            )),
+        )
         .merge(directory::routes(auth.client_ip_header.clone()))
         .merge(register)
         .merge(login)
@@ -218,6 +250,8 @@ async fn no_store(request: Request, next: Next) -> Response {
 enum Error {
     Invalid,
     Rejected,
+    NotFound,
+    Conflict,
     Unavailable,
 }
 
@@ -226,6 +260,8 @@ impl IntoResponse for Error {
         match self {
             Self::Invalid => StatusCode::BAD_REQUEST,
             Self::Rejected => StatusCode::UNAUTHORIZED,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::Conflict => StatusCode::CONFLICT,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         }
         .into_response()
@@ -299,6 +335,10 @@ impl<K: Clone + Eq + Hash, V> Expiring<K, V> {
             .filter(|(deadline, _)| *deadline > now)
             .map(|(_, value)| value)
     }
+
+    fn retain(&mut self, keep: impl Fn(&V) -> bool) {
+        self.entries.retain(|_, (_, value)| keep(value));
+    }
 }
 
 struct Registration {
@@ -307,19 +347,27 @@ struct Registration {
 }
 
 struct Authentication {
-    login: Uuid,
+    /// The login handle the client asked for, if it gave one.
+    login: Option<Uuid>,
+    state: DiscoverableAuthentication,
+}
+
+/// Whose session it is and which passkey opened it.
+#[derive(Clone, Copy)]
+struct Owner {
     account: [u8; 16],
-    credential: String,
-    state: PasskeyAuthentication,
+    passkey: Uuid,
 }
 
 struct Service {
     directory: directory::Directory,
     webauthn: Webauthn,
     connection: Connection,
+    decoys: WebauthnFakeCredentialGenerator<FakePasskeyDistribution>,
     registrations: Expiring<Uuid, Registration>,
+    additions: Expiring<Uuid, passkeys::Addition>,
     logins: Expiring<Uuid, Authentication>,
-    sessions: Expiring<[u8; 32], [u8; 16]>,
+    sessions: Expiring<[u8; 32], Owner>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -339,6 +387,11 @@ struct Login {
     login: Uuid,
 }
 
+#[derive(Deserialize)]
+struct LoginStart {
+    login: Option<Uuid>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Session {
     token: Uuid,
@@ -348,15 +401,30 @@ struct Session {
 impl Service {
     fn register_start(&mut self) -> Result<Options<CreationChallengeResponse>, Error> {
         let login = Uuid::new_v4();
-        let name = login.to_string();
-        let (options, state) = self
-            .webauthn
-            .start_passkey_registration(login, &name, "Sovra account", None)
-            .map_err(|_| Error::Unavailable)?;
+        let (options, state) = self.start_registration(login, Vec::new())?;
         let flow = Uuid::new_v4();
         self.registrations
             .insert(flow, Registration { login, state }, Instant::now())?;
         Ok(Options { flow, options })
+    }
+
+    /// Asks for a discoverable passkey, so signing in needs no login handle.
+    fn start_registration(
+        &self,
+        login: Uuid,
+        exclude: Vec<CredentialID>,
+    ) -> Result<(CreationChallengeResponse, PasskeyRegistration), Error> {
+        let (mut options, state) = self
+            .webauthn
+            .start_passkey_registration(login, &login.to_string(), "Sovra account", Some(exclude))
+            .map_err(|_| Error::Unavailable)?;
+        let selection = options
+            .public_key
+            .authenticator_selection
+            .get_or_insert_default();
+        selection.resident_key = Some(ResidentKeyRequirement::Required);
+        selection.require_resident_key = true;
+        Ok((options, state))
     }
 
     fn register_finish(
@@ -372,95 +440,105 @@ impl Service {
             .webauthn
             .finish_passkey_registration(&request.credential, &state)
             .map_err(|_| Error::Rejected)?;
-        let account = Uuid::new_v4();
-        let bytes = serde_json::to_string(&passkey).map_err(|_| Error::Unavailable)?;
-        let credential_id: &[u8] = passkey.cred_id().as_ref();
-        let inserted = self
-            .connection
-            .execute(
-                "INSERT INTO passkey_account (login_id, account_id, credential_id, credential)
-                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
-                params![login.as_bytes(), account.as_bytes(), credential_id, bytes],
-            )
-            .map_err(|_| Error::Unavailable)?;
-        if inserted != 1 {
+        if !passkeys::create_account(&mut self.connection, login, &passkey)? {
             return Err(Error::Rejected);
         }
         Ok(Login { login })
     }
 
+    /// Without a handle the client picks any passkey it holds. With one, the
+    /// options list that account's passkeys, which also covers passkeys that
+    /// were registered before discoverable ones were required.
     fn login_start(
         &mut self,
-        Login { login }: Login,
+        LoginStart { login }: LoginStart,
     ) -> Result<Options<RequestChallengeResponse>, Error> {
-        let (account, credential): ([u8; 16], String) = self
-            .connection
-            .query_row(
-                "SELECT account_id, credential FROM passkey_account WHERE login_id = ?1",
-                [login.as_bytes()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|_| Error::Unavailable)?
-            .ok_or(Error::Rejected)?;
-        let passkey = serde_json::from_str(&credential).map_err(|_| Error::Unavailable)?;
-        let (options, state) = self
+        let (mut options, state) = self
             .webauthn
-            .start_passkey_authentication(&[passkey])
+            .start_discoverable_authentication()
             .map_err(|_| Error::Unavailable)?;
+        // The client decides between autofill and an explicit prompt.
+        options.mediation = None;
+        if let Some(login) = login {
+            options.public_key.allow_credentials = self
+                .allowed_credentials(login)?
+                .into_iter()
+                .map(|id| AllowCredentials {
+                    type_: "public-key".into(),
+                    id: id.into(),
+                    transports: None,
+                })
+                .collect();
+        }
         let flow = Uuid::new_v4();
-        self.logins.insert(
-            flow,
-            Authentication {
-                login,
-                account,
-                credential,
-                state,
-            },
-            Instant::now(),
-        )?;
+        self.logins
+            .insert(flow, Authentication { login, state }, Instant::now())?;
         Ok(Options { flow, options })
+    }
+
+    /// An unknown handle gets stable made-up credential IDs, so the response
+    /// does not tell whether the account exists.
+    fn allowed_credentials(&self, login: Uuid) -> Result<Vec<Vec<u8>>, Error> {
+        let stored = passkeys::credential_ids(&self.connection, login)?;
+        if !stored.is_empty() {
+            return Ok(stored);
+        }
+        // The generator also returns empty lists, which no real account has.
+        for salt in 0..=u8::MAX {
+            let decoys = self
+                .decoys
+                .generate(&[login.as_bytes().as_slice(), &[salt]].concat())
+                .map_err(|_| Error::Unavailable)?;
+            if !decoys.is_empty() {
+                return Ok(decoys.into_iter().map(Into::into).collect());
+            }
+        }
+        Err(Error::Unavailable)
     }
 
     fn login_finish(&mut self, request: Complete<PublicKeyCredential>) -> Result<Session, Error> {
         let Some(Authentication {
-            login,
-            account,
-            credential,
+            login: requested,
             state,
         }) = self.logins.take(&request.flow, Instant::now())
         else {
             return Err(Error::Rejected);
         };
+        let credential = &request.credential;
+        let handle = credential
+            .get_user_unique_id()
+            .map(Uuid::from_slice)
+            .transpose()
+            .map_err(|_| Error::Rejected)?;
+        let login = match (requested, handle) {
+            (Some(requested), Some(handle)) if requested != handle => return Err(Error::Rejected),
+            (_, Some(login)) | (Some(login), None) => login,
+            (None, None) => return Err(Error::Rejected),
+        };
+        // Read now, not at the start: a passkey removed during the ceremony no
+        // longer signs in, and the counter is checked against its latest value.
+        let stored = passkeys::find(&self.connection, login, credential.get_credential_id())?
+            .ok_or(Error::Rejected)?;
+        let mut passkey: Passkey =
+            serde_json::from_str(&stored.credential).map_err(|_| Error::Unavailable)?;
         let result = self
             .webauthn
-            .finish_passkey_authentication(&request.credential, &state)
+            .finish_discoverable_authentication(credential, state, &[(&passkey).into()])
             .map_err(|_| Error::Rejected)?;
-        let mut passkey: Passkey =
-            serde_json::from_str(&credential).map_err(|_| Error::Unavailable)?;
         passkey.update_credential(&result).ok_or(Error::Rejected)?;
-        let updated = serde_json::to_string(&passkey).map_err(|_| Error::Unavailable)?;
-        let changed = self
-            .connection
-            .execute(
-                "UPDATE passkey_account SET credential = ?1
-                 WHERE login_id = ?2 AND account_id = ?3 AND credential = ?4",
-                params![updated, login.as_bytes(), account, credential],
-            )
-            .map_err(|_| Error::Unavailable)?;
-        if changed != 1 {
+        if !passkeys::update(&self.connection, &stored, &passkey)? {
             return Err(Error::Rejected);
         }
         let token = Uuid::new_v4();
         self.sessions
-            .insert(session_key(token), account, Instant::now())?;
+            .insert(session_key(token), stored.owner, Instant::now())?;
         Ok(Session {
             token,
             expires_in: SESSION_TTL.as_secs(),
         })
     }
 
-    fn authenticate(&self, token: Uuid) -> Result<[u8; 16], Error> {
+    fn authenticate(&self, token: Uuid) -> Result<Owner, Error> {
         self.sessions
             .get(&session_key(token), Instant::now())
             .copied()
@@ -494,7 +572,7 @@ async fn register_finish(
 
 async fn login_start(
     State(auth): State<Auth>,
-    body: Result<Json<Login>, JsonRejection>,
+    body: Result<Json<LoginStart>, JsonRejection>,
 ) -> Result<Json<Options<RequestChallengeResponse>>, Error> {
     let body = payload(body)?;
     auth.run(move |service| service.login_start(body))

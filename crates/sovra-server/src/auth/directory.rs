@@ -94,7 +94,7 @@ fn endpoint<T: DeserializeOwned + Send + 'static>(
             let token = bearer(&headers)?;
             let body = payload(body)?;
             auth.run(move |service| {
-                let account = service.authenticate(token)?;
+                let account = service.authenticate(token)?.account;
                 let directory = &mut service.directory;
                 if let Err(wait) = directory.accounts.check(account, Instant::now()) {
                     return Ok(rate_limit::retry_after(wait));

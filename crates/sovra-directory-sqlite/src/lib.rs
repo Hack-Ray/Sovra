@@ -39,7 +39,7 @@ impl SqliteDirectory {
             sql(connection.pragma_query_value(None, "application_id", |row| row.get(0)))?;
         let version: i32 =
             sql(connection.pragma_query_value(None, "user_version", |row| row.get(0)))?;
-        if role != 0x5356_4D44 || !matches!(version, 4..=6) {
+        if role != 0x5356_4D44 || !matches!(version, 4..=7) {
             return Err(DirectoryError);
         }
         sql(connection.pragma_update(None, "foreign_keys", true))?;

@@ -58,3 +58,16 @@ fn reason(world: &mut TransportWorld) {
 fn reconnect(world: &mut TransportWorld) {
     assert_eq!(world.result, json!({"attempts":2,"cursor":2,"reasons":[]}));
 }
+
+#[given("瀏覽器的串流沒有非同步迭代器且 WebTransport 無法連線")]
+fn backlog(world: &mut TransportWorld) {
+    world.network = "backlog";
+}
+
+#[then("用戶端以一條 WebSocket 連線接收 256 則積壓訊息與回應")]
+fn backlog_delivered(world: &mut TransportWorld) {
+    assert_eq!(
+        world.result,
+        json!({"attempts":1,"received":256,"reasons":["handshake_failed"]})
+    );
+}

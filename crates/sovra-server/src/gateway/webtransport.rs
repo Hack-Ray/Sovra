@@ -25,6 +25,23 @@ use wtransport_proto::{
 
 use super::{websocket::MAX_MESSAGE_BYTES, wire};
 
+// Outbound delivery frames add a group ID and sequence/epoch metadata.
+const MAX_DELIVERY_BYTES: usize = MAX_MESSAGE_BYTES + 256;
+
+fn transport_config() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(1u32.into()) // extended CONNECT
+        .max_concurrent_uni_streams(3u32.into()) // control and QPACK
+        .stream_receive_window((128 * 1024u32).into())
+        .receive_window((512 * 1024u32).into())
+        .send_window(2 * 1024 * 1024)
+        .datagram_receive_buffer_size(Some(16 * 1024))
+        .datagram_send_buffer_size(16 * 1024)
+        .keep_alive_interval(Some(Duration::from_secs(10)));
+    transport
+}
+
 pub struct WebTransport {
     pub local_addr: SocketAddr,
     ready: Mutex<mpsc::Receiver<Session>>,
@@ -55,8 +72,9 @@ pub fn bind(
     tls.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
     let crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|_| "WebTransport QUIC")?;
-    let endpoint = Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), addr)
-        .map_err(|_| "WebTransport listener")?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(Arc::new(transport_config()));
+    let endpoint = Endpoint::server(config, addr).map_err(|_| "WebTransport listener")?;
     let local_addr = endpoint.local_addr().map_err(|_| "WebTransport address")?;
     Ok(listen(endpoint, local_addr, origin, backlog))
 }
@@ -195,15 +213,17 @@ impl Connection for Session {
     type Inbound = Reader;
     type Outbound = Writer;
     fn split(self) -> (Reader, Writer) {
-        let mut codec = LengthDelimitedCodec::builder();
-        codec.max_frame_length(MAX_MESSAGE_BYTES);
+        let mut inbound = LengthDelimitedCodec::builder();
+        inbound.max_frame_length(MAX_MESSAGE_BYTES);
+        let mut outbound = LengthDelimitedCodec::builder();
+        outbound.max_frame_length(MAX_DELIVERY_BYTES);
         (
             Reader {
-                frames: codec.new_read(self.recv),
+                frames: inbound.new_read(self.recv),
                 request: self.request,
             },
             Writer {
-                frames: codec.new_write(self.send),
+                frames: outbound.new_write(self.send),
                 _control: self._control,
                 _response: self._response,
             },
@@ -251,13 +271,20 @@ mod tests {
     #[tokio::test]
     async fn both_tokens_exchange_frames_across_udp_rebinding() {
         for token in ["webtransport", "webtransport-h3"] {
-            tokio::time::timeout(Duration::from_secs(5), exchange(token))
+            tokio::time::timeout(Duration::from_secs(5), exchange(token, false))
                 .await
                 .unwrap();
         }
     }
 
-    async fn exchange(token: &str) {
+    #[tokio::test]
+    async fn idle_session_remains_connected() {
+        tokio::time::timeout(Duration::from_secs(40), exchange("webtransport", true))
+            .await
+            .unwrap();
+    }
+
+    async fn exchange(token: &str, idle: bool) {
         let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = identity.cert.der().clone();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
@@ -310,6 +337,16 @@ mod tests {
         assert_eq!(varint(&mut recv).await, Some(u64::from(req.id())));
         let mut send = FramedWrite::new(send, LengthDelimitedCodec::new());
         let mut recv = FramedRead::new(recv, LengthDelimitedCodec::new());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), conn.open_bi())
+                .await
+                .is_err()
+        );
+        if idle {
+            // Longer than the previous default idle timeout. The client
+            // has no keepalive configured.
+            tokio::time::sleep(Duration::from_secs(31)).await;
+        }
         for n in 1..=2 {
             if n == 2 {
                 client
@@ -330,5 +367,30 @@ mod tests {
                 Frame::Ready
             );
         }
+        use sovra_protocol::{DeviceId, Envelope, EnvelopeKind, Epoch, GroupId, MessageId, Seq};
+
+        let mut envelope = Envelope {
+            id: MessageId(1),
+            group: GroupId(2),
+            sender: DeviceId(3),
+            kind: EnvelopeKind::Application,
+            epoch: Epoch(u64::MAX),
+            ciphertext: Vec::new(),
+        };
+        let overhead = wire::encode(&Frame::Send(envelope.clone())).len();
+        envelope.ciphertext = vec![0; (MAX_MESSAGE_BYTES - overhead) / 2];
+        let sent = wire::encode(&Frame::Send(envelope.clone()));
+        assert!(sent.len() <= MAX_MESSAGE_BYTES && sent.len() >= MAX_MESSAGE_BYTES - 1);
+        send.send(axum::body::Bytes::from(sent)).await.unwrap();
+        assert!(matches!(input.recv().await.unwrap(), Some(Frame::Send(_))));
+        let delivery = Frame::Deliver {
+            seq: Seq(u64::MAX),
+            epoch_bound: Epoch(u64::MAX),
+            envelope,
+        };
+        assert!(wire::encode(&delivery).len() > MAX_MESSAGE_BYTES);
+        output.send(delivery.clone()).await.unwrap();
+        let bytes = recv.next().await.unwrap().unwrap();
+        assert!(wire::decode(std::str::from_utf8(&bytes).unwrap()).unwrap() == delivery);
     }
 }

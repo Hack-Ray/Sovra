@@ -26,7 +26,7 @@ globalThis.WebTransport = class {
       this.ready = new Promise(() => {});
       return;
     }
-    if (scenario === "failed") {
+    if (scenario === "failed" || scenario === "backlog") {
       this.ready = Promise.reject(Error("native error omitted"));
       return;
     }
@@ -73,16 +73,50 @@ globalThis.WebSocket = class {
   constructor(url) {
     assert.equal(url, "wss://localhost/gateway");
     assert.ok(closed);
-    queueMicrotask(() => this.onopen());
+    queueMicrotask(() => {
+      this.onopen();
+      if (scenario === "backlog") this.onmessage({ data: '{"type":"challenge"}' });
+    });
   }
   send(data) {
-    assert.deepEqual(JSON.parse(data), resume);
+    const frame = JSON.parse(data);
+    if (scenario === "backlog") {
+      if (frame.type === "authenticate") {
+        this.onmessage({ data: JSON.stringify({ type: "ready" }) });
+      } else if (frame.type === "resume") {
+        for (let seq = 1; seq <= 256; seq++) {
+          this.onmessage({ data: JSON.stringify({ type: "deliver", seq }) });
+        }
+        this.onmessage({ data: JSON.stringify({ type: "accepted" }) });
+      }
+      return;
+    }
+    assert.deepEqual(frame, resume);
     this.onmessage({ data: JSON.stringify({ type: "ready" }) });
   }
-  close() { this.onclose(); }
+  close() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this.onclose();
+  }
 };
 
-if (scenario === "switch") {
+if (scenario === "backlog") {
+  // Safari versions without an async iterator on ReadableStream still fall back.
+  Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, { value: undefined });
+  await runGateway({
+    origin, record, signal: stop.signal,
+    groups: () => [group], pending: () => [],
+    authenticate: () => ({ type: "authenticate" }),
+    async onFrame(frame) {
+      if (frame.type === "deliver") delivered.push(frame.seq);
+      if (frame.type === "accepted") stop.abort();
+    }
+  });
+  assert.deepEqual(delivered, Array.from({ length: 256 }, (_, index) => index + 1));
+  assert.equal(attempts, 1);
+  console.log(JSON.stringify({ attempts, received: delivered.length, reasons }));
+} else if (scenario === "switch") {
   await runGateway({
     origin, record, signal: stop.signal,
     groups: () => [group], pending: () => [],
