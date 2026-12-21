@@ -6,6 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+wtransport-proto = "0.7.2"
+tokio-util = { version = "0.7", features = ["codec"] }
+futures-util = { version = "0.3", features = ["sink"] }
 axum = { version = "0.8", features = ["ws"] }
 hmac = "0.12"
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -31,7 +35,7 @@ webauthn-rs = "=0.5.5"
 
 [dev-dependencies]
 ed25519-dalek = { version = "2.2", default-features = false, features = ["fast", "std"] }
-futures-util = "0.3"
+rcgen = "0.14"
 tempfile = "3"
 tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }

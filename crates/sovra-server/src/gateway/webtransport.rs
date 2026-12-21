@@ -1,0 +1,236 @@
+//! One WebTransport session per QUIC connection. The server opens the gateway
+//! stream so a browser can receive its challenge without first writing bytes.
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use quinn::{
+    rustls::{
+        self,
+        pki_types::{CertificateDer, PrivateKeyDer},
+    },
+    Endpoint, RecvStream, SendStream,
+};
+use sovra_ports::server::{Connection, Frame, Inbound, Outbound, PortError, Transport};
+use tokio::sync::{mpsc, Mutex};
+use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+use wtransport_proto::{
+    frame::Frame as H3Frame,
+    headers::Headers,
+    ids::{SessionId, StreamId},
+    session::{SessionRequest, SessionResponse},
+    settings::Settings,
+    varint::VarInt,
+    WEBTRANSPORT_ALPN,
+};
+
+use super::{websocket::MAX_MESSAGE_BYTES, wire};
+
+pub struct WebTransport {
+    ready: Mutex<mpsc::Receiver<Session>>,
+    listener: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WebTransport {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
+
+pub fn bind(
+    addr: SocketAddr,
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    origin: String,
+    backlog: usize,
+) -> Result<WebTransport, &'static str> {
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| "WebTransport TLS")?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|_| "WebTransport certificate")?;
+    tls.alpn_protocols = vec![WEBTRANSPORT_ALPN.to_vec()];
+    let crypto =
+        quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(|_| "WebTransport QUIC")?;
+    let endpoint = Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), addr)
+        .map_err(|_| "WebTransport listener")?;
+    Ok(listen(endpoint, origin, backlog))
+}
+
+// The driver may cancel accept() on every sweep. Keep handshakes in separate
+// tasks and count in-flight and completed ones against the same backlog.
+fn listen(endpoint: Endpoint, origin: String, backlog: usize) -> WebTransport {
+    let (tx, ready) = mpsc::channel(backlog);
+    let listener = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(permit) = tx.clone().try_reserve_owned() else {
+                incoming.refuse();
+                continue;
+            };
+            let origin = origin.clone();
+            tokio::spawn(async move {
+                if let Ok(Some(session)) =
+                    tokio::time::timeout(Duration::from_secs(5), handshake(incoming, &origin)).await
+                {
+                    permit.send(session);
+                }
+            });
+        }
+    });
+    WebTransport {
+        ready: Mutex::new(ready),
+        listener,
+    }
+}
+
+impl Transport for WebTransport {
+    type Conn = Session;
+    async fn accept(&self) -> Result<Session, PortError> {
+        self.ready.lock().await.recv().await.ok_or_else(closed)
+    }
+}
+
+async fn varint(stream: &mut RecvStream) -> Option<u64> {
+    let mut bytes = [0; 8];
+    stream.read_exact(&mut bytes[..1]).await.ok()?;
+    let size = 1 << (bytes[0] >> 6);
+    bytes[0] &= 63;
+    stream.read_exact(&mut bytes[1..size]).await.ok()?;
+    Some(bytes[..size].iter().fold(0, |n, b| n * 256 + u64::from(*b)))
+}
+
+async fn headers(stream: &mut RecvStream) -> Option<Headers> {
+    if varint(stream).await? != 1 {
+        return None;
+    }
+    let len = varint(stream).await?;
+    if len > 16384 {
+        return None;
+    }
+    let mut payload = vec![0; len as usize];
+    stream.read_exact(&mut payload).await.ok()?;
+    Headers::with_frame(&H3Frame::new_headers(payload.into())).ok()
+}
+
+async fn handshake(incoming: quinn::Incoming, origin: &str) -> Option<Session> {
+    let conn = incoming.await.ok()?;
+    let mut control = conn.open_uni().await.ok()?;
+    let mut settings = vec![0]; // HTTP/3 control stream
+    Settings::builder()
+        .enable_connect_protocol()
+        .enable_h3_datagrams()
+        .enable_webtransport()
+        .webtransport_max_sessions(VarInt::from_u32(1))
+        .build()
+        .generate_frame()
+        .write(&mut settings)
+        .ok()?;
+    control.write_all(&settings).await.ok()?;
+
+    let (mut response, mut request) = conn.accept_bi().await.ok()?;
+    let mut fields = headers(&mut request).await?;
+    // wtransport-proto 0.7 accepts the legacy spelling only. Normalize
+    // this one alias before its regular extended CONNECT validation.
+    if fields.get(":protocol") == Some("webtransport-h3") {
+        fields.insert(":protocol", "webtransport");
+    }
+    let connect = SessionRequest::try_from(fields).ok()?;
+    if connect.path() != "/gateway"
+        || connect.origin() != Some(origin)
+        || format!("https://{}", connect.authority()) != origin
+    {
+        return None;
+    }
+    let id = SessionId::try_from_session_stream(StreamId::new(
+        VarInt::try_from(u64::from(request.id())).ok()?,
+    ))
+    .ok()?;
+    let mut ok = SessionResponse::ok();
+    ok.add("sec-webtransport-http3-draft", "draft02");
+    let mut bytes = Vec::new();
+    ok.headers().generate_frame().write(&mut bytes).ok()?;
+    response.write_all(&bytes).await.ok()?;
+    let (mut send, recv) = conn.open_bi().await.ok()?;
+    bytes.clear();
+    H3Frame::new_webtransport(id).write(&mut bytes).ok()?;
+    send.write_all(&bytes).await.ok()?;
+    Some(Session {
+        send,
+        recv,
+        request,
+        _control: control,
+        _response: response,
+    })
+}
+
+pub struct Session {
+    send: SendStream,
+    recv: RecvStream,
+    request: RecvStream,
+    _control: SendStream,
+    _response: SendStream,
+}
+
+pub struct Reader {
+    frames: FramedRead<RecvStream, LengthDelimitedCodec>,
+    request: RecvStream,
+}
+pub struct Writer {
+    frames: FramedWrite<SendStream, LengthDelimitedCodec>,
+    _control: SendStream,
+    _response: SendStream,
+}
+
+impl Connection for Session {
+    type Inbound = Reader;
+    type Outbound = Writer;
+    fn split(self) -> (Reader, Writer) {
+        let mut codec = LengthDelimitedCodec::builder();
+        codec.max_frame_length(MAX_MESSAGE_BYTES);
+        (
+            Reader {
+                frames: codec.new_read(self.recv),
+                request: self.request,
+            },
+            Writer {
+                frames: codec.new_write(self.send),
+                _control: self._control,
+                _response: self._response,
+            },
+        )
+    }
+}
+
+fn closed() -> PortError {
+    PortError("WebTransport stream closed".into())
+}
+
+impl Inbound for Reader {
+    async fn recv(&mut self) -> Result<Option<Frame>, PortError> {
+        tokio::select! {
+            _ = self.request.read_chunk(1, true) => Ok(None),
+            next = self.frames.next() => next.map(|result| {
+                let bytes = result.map_err(|_| closed())?;
+                std::str::from_utf8(&bytes).ok().and_then(|s|wire::decode(s).ok())
+                    .ok_or_else(|| PortError("undecodable gateway frame".into()))
+            }).transpose(),
+        }
+    }
+}
+
+impl Outbound for Writer {
+    async fn send(&mut self, frame: Frame) -> Result<(), PortError> {
+        self.frames
+            .send(axum::body::Bytes::from(wire::encode(&frame)))
+            .await
+            .map_err(|_| closed())
+    }
+    async fn close(self) {
+        let mut send = self.frames.into_inner();
+        if send.finish().is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), send.stopped()).await;
+        }
+    }
+}

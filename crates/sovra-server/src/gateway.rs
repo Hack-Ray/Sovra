@@ -7,6 +7,7 @@
 
 pub mod directory;
 pub mod websocket;
+pub mod webtransport;
 pub mod wire;
 
 use std::{
