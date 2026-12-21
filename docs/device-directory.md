@@ -34,14 +34,18 @@
 | --- | --- | --- |
 | `POST /auth/register/start` | 無 | `flow` 與瀏覽器使用的 `options` |
 | `POST /auth/register/finish` | `flow` 與 `credential` | 新帳號的公開登入代號 `login` |
-| `POST /auth/login/start` | `login` | `flow` 與瀏覽器使用的 `options` |
+| `POST /auth/login/start` | 空物件，或瀏覽器保留的 `login` | `flow` 與瀏覽器使用的 `options` |
 | `POST /auth/login/finish` | `flow` 與 `credential` | 工作階段 `token` 與剩餘秒數 `expires_in` |
 | `GET /auth/session` | `Authorization: Bearer <token>` | 有效時為 HTTP 204 |
 | `DELETE /auth/session` | `Authorization: Bearer <token>` | 只結束當前工作階段，成功回 204 |
+| `GET /auth/passkeys` | `Authorization: Bearer <token>` | `passkeys` 陣列，每筆含 `id, created_at, current` |
+| `POST /auth/passkeys/start` | `Authorization: Bearer <token>` | `flow` 與瀏覽器使用的 `options`，達上限時回 409 |
+| `POST /auth/passkeys/finish` | `Authorization: Bearer <token>`、`flow` 與 `credential` | 成功回 201，驗證失敗回 400，達上限時回 409 |
+| `DELETE /auth/passkeys/{id}` | `Authorization: Bearer <token>` | 成功回 204，不屬於此帳號或不存在回 404，最後一把回 409 |
 
-公開登入代號由伺服器隨機產生。它也是 WebAuthn 的公開 user handle，與資料庫的內部帳號 ID 獨立。客戶端需保留此代號供登入。註冊只可建立新帳號，憑證只會綁定成功驗證的註冊工作階段。登入後的憑證計數器與備份狀態以條件式寫入保存。
+公開登入代號由伺服器隨機產生。它也是 WebAuthn 的公開 user handle，與資料庫的內部帳號 ID 獨立。登入時驗證器會回傳它，客戶端不需保留。註冊只可建立新帳號，憑證只會綁定成功驗證的註冊工作階段。`created_at` 是 Unix 秒數，升級前的 passkey 為 `null`。`id` 是隨機的管理用代號，與 credential ID 無關。工作階段失效時，管理端點一律回 401。登入後的憑證計數器與備份狀態以條件式寫入保存。
 
-挑戰由伺服器保留兩分鐘且只能使用一次。工作階段保留十五分鐘，伺服器只持有憑證雜湊。兩者在服務重啟時失效。註冊與登入各有獨立的進行中挑戰上限。對外公開服務前仍需在 HTTPS 入口設置請求限流。
+挑戰由伺服器保留兩分鐘且只能使用一次。工作階段保留十五分鐘，伺服器只持有憑證雜湊。兩者在服務重啟時失效。註冊、登入與新增 passkey 各有獨立的進行中挑戰上限與速率限制。移除 passkey 會結束以它開啟的工作階段。
 
 用 `cargo test -p sovra-bdd --test bdd --locked` 執行裝置目錄與 passkey 情境。測試使用軟體驗證器。實際使用時，passkey 私鑰留在使用者的驗證器。
 

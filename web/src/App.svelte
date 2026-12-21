@@ -6,6 +6,7 @@
   import { InMemoryTransport } from "./chat/transport";
   import Login from "./Login.svelte";
   import { readLoginHandle, saveLoginHandle } from "./login-store";
+  import Passkeys from "./Passkeys.svelte";
   import { messageStorageEvents } from "./messages/browser";
   import { routeFromHash, routes } from "./routes";
   import { applyTheme, parseTheme, saveTheme, type ThemePreference } from "./theme";
@@ -28,12 +29,18 @@
     rejected: "無法驗證這把 Passkey，請選擇原先註冊的 Passkey 後重試。",
     expired: "工作階段已過期，請重新登入。",
     limited: "驗證次數過多，請稍後重試。",
+    conflict: "目前無法變更 Passkey，請重新整理後重試。",
   };
   let theme = $state(untrack(() => initialTheme));
   let route = $state(routeFromHash(window.location.hash));
   let heading: HTMLHeadingElement;
   let handle = $state<string | null>(null);
-  let phase = $state<"loading" | "ready" | "busy" | "storage-unavailable">("loading");
+  let phase = $state<"loading" | "ready" | "busy">("loading");
+  let handleStorage = $state(false);
+  let autofillOffered = $state(false);
+  let autofillPaused = $state(false);
+  let stopAutofill = new AbortController();
+  let autofillDone = Promise.resolve();
   let feedback = $state<Feedback | null>(null);
   let messageStorageFull = $state(false);
   let messageStorageConflict = $state(false);
@@ -43,7 +50,9 @@
   let sessionTimer: number | undefined;
   let checkSequence = 0;
   const isLogin = $derived(route.hash === "#/login");
+  const isSettings = $derived(route.hash === "#/settings");
   const isChat = $derived(route.hash === "#/chats" || route.hash === "#/chat");
+  const wantsAutofill = $derived(isLogin && session === null && phase !== "loading" && !autofillPaused);
   const scenario = import.meta.env.MODE === "e2e" ? new URLSearchParams(window.location.search) : null;
   const chat = createChatModel(
     new InMemoryTransport({ failFirst: scenario?.get("chat") === "retry" }),
@@ -74,15 +83,27 @@
     feedback = { role: "alert", text };
   }
 
-  function authFailure(error: unknown) {
-    alert(error instanceof AuthError ? errorMessages[error.code] : errorMessages.unavailable);
+  function failureText(error: unknown) {
+    return error instanceof AuthError ? errorMessages[error.code] : errorMessages.unavailable;
   }
 
-  function expireSession(current: Session) {
+  function authFailure(error: unknown) {
+    alert(failureText(error));
+  }
+
+  function startSession(current: Session) {
+    session = current;
+    feedback = null;
+    sessionTimer = window.setTimeout(() => expireSession(current), current.expiresIn * 1000);
+    if (route.hash === "#/chats") void checkSession(current);
+    else window.location.hash = "#/chats";
+  }
+
+  function expireSession(current: Session, reason = errorMessages.expired) {
     if (current !== session) return;
     window.clearTimeout(sessionTimer);
     session = null;
-    alert(errorMessages.expired);
+    alert(reason);
     if (!isLogin) window.location.replace("#/login");
   }
 
@@ -104,10 +125,11 @@
   async function loadHandle() {
     try {
       handle = await readLoginHandle();
-      phase = "ready";
+      handleStorage = true;
     } catch {
-      phase = "storage-unavailable";
-      alert("無法使用本機儲存空間。請允許儲存後重新整理。");
+      alert("無法使用本機儲存空間，因此無法註冊。你仍可用既有的 Passkey 登入。");
+    } finally {
+      phase = "ready";
     }
   }
 
@@ -132,11 +154,67 @@
     }
   }
 
-  async function register() {
-    if (phase !== "ready" || handle !== null) return;
+  function whenVisible(signal: AbortSignal) {
+    return new Promise<void>((resolve) => {
+      function check() {
+        if (!signal.aborted && document.visibilityState !== "visible") return;
+        document.removeEventListener("visibilitychange", check);
+        signal.removeEventListener("abort", check);
+        resolve();
+      }
+      document.addEventListener("visibilitychange", check);
+      signal.addEventListener("abort", check);
+      check();
+    });
+  }
+
+  /** Keeps passkeys on offer in browser autofill. Failures before a pick only leave the buttons. */
+  async function offerAutofill(signal: AbortSignal) {
+    if (!(await auth.autofillAvailable())) return;
+    let picked = false;
+    try {
+      while (!signal.aborted) {
+        await whenVisible(signal);
+        if (signal.aborted) return;
+        autofillOffered = true;
+        try {
+          startSession(await auth.login({ autofill: { signal, picked() {
+            picked = true;
+            phase = "busy";
+            feedback = null;
+          } } }));
+          return;
+        } catch (error) {
+          if (picked) authFailure(error);
+          if (picked || !(error instanceof AuthError) || error.code !== "timeout") return;
+        }
+      }
+    } finally {
+      autofillOffered = false;
+      if (picked) phase = "ready";
+    }
+  }
+
+  // The browser runs one passkey request at a time, so a button replaces autofill.
+  async function runCeremony(ceremony: () => Promise<void>) {
     phase = "busy";
     feedback = null;
+    autofillPaused = true;
     try {
+      stopAutofill.abort();
+      await autofillDone;
+      await ceremony();
+    } catch (error) {
+      authFailure(error);
+    } finally {
+      phase = "ready";
+      autofillPaused = false;
+    }
+  }
+
+  async function register() {
+    if (phase !== "ready" || !handleStorage || handle !== null) return;
+    await runCeremony(async () => {
       if (navigator.locks) {
         await navigator.locks.request("sovra-passkey-registration", { ifAvailable: true }, async (lock) => {
           if (lock) await registerWithFreshHandle();
@@ -145,29 +223,21 @@
       } else {
         await registerWithFreshHandle();
       }
-    } catch (error) {
-      authFailure(error);
-    } finally {
-      phase = "ready";
-    }
+    });
   }
 
-  async function signIn() {
-    if (phase !== "ready" || handle === null || session !== null) return;
-    phase = "busy";
-    feedback = null;
-    try {
-      const current = await auth.login(handle);
-      session = current;
-      sessionTimer = window.setTimeout(() => expireSession(current), current.expiresIn * 1000);
-      if (route.hash === "#/chats") void checkSession(current);
-      else window.location.hash = "#/chats";
-    } catch (error) {
-      authFailure(error);
-    } finally {
-      phase = "ready";
-    }
+  async function signIn(withHandle: string | null) {
+    if (phase !== "ready" || session !== null) return;
+    await runCeremony(async () => startSession(await auth.login({ handle: withHandle })));
   }
+
+  $effect(() => {
+    if (!wantsAutofill) return;
+    const stop = new AbortController();
+    stopAutofill = stop;
+    autofillDone = offerAutofill(stop.signal);
+    return () => stop.abort();
+  });
 
   function changeTheme(event: Event & { currentTarget: HTMLSelectElement }) {
     theme = parseTheme(event.currentTarget.value);
@@ -259,13 +329,28 @@
     {#if isLogin}
       <Login
         ready={phase === "ready"}
+        canRegister={phase === "ready" && handleStorage && handle === null}
         busy={phase === "busy" || phase === "loading"}
+        autofill={autofillOffered}
         hasHandle={handle !== null}
         signedIn={session !== null}
         {feedback}
         {register}
-        {signIn}
+        signIn={() => signIn(handle)}
+        signInWithOther={() => signIn(null)}
       />
+    {:else if isSettings}
+      {#if session !== null}
+        {@const current = session}
+        <Passkeys
+          {auth}
+          token={current.token}
+          {failureText}
+          expire={(reason) => expireSession(current, reason)}
+        />
+      {:else}
+        <p class="session-status">登入後可在這裡管理 Passkey。</p>
+      {/if}
     {:else if isChat}
       {#if session !== null}
         <p class="session-status" role="status">
