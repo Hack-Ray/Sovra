@@ -3,6 +3,7 @@ mod gateway;
 mod passkey_auth;
 mod queue_sqlite;
 mod sequencer;
+mod transport_fallback;
 
 use std::{ffi::OsStr, path::Path};
 
@@ -18,6 +19,7 @@ async fn main() {
         "passkey_auth.feature",
         "queue_sqlite.feature",
         "gateway.feature",
+        "transport_fallback.feature",
     ] {
         assert!(features.join(file).is_file(), "missing BDD feature: {file}");
     }
@@ -91,4 +93,12 @@ async fn main() {
         .await;
     assert!(!result.execution_has_failed(), "Passkey BDD failed");
     assert!(result.passed_steps() > 0, "Passkey BDD executed no steps");
+
+    let result = transport_fallback::TransportWorld::cucumber()
+        .fail_on_skipped()
+        .with_cli(cli::Opts::<_, _, _, cli::Empty>::default())
+        .run(features.join("transport_fallback.feature"))
+        .await;
+    assert!(!result.execution_has_failed(), "Transport BDD failed");
+    assert!(result.passed_steps() > 0, "Transport BDD executed no steps");
 }
