@@ -16,6 +16,7 @@ use sovra_server::{
         directory::{DirectoryDevices, PasskeyAccounts},
         websocket, Driver, Settings,
     },
+    push::{Store, Vapid, WebPush},
 };
 use tokio::net::TcpListener;
 
@@ -67,6 +68,7 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), &'static str> {
     let config = Config::from_env()?;
+    let vapid = Vapid::from_env()?;
     let listener = TcpListener::bind(config.listen)
         .await
         .map_err(|_| "bind listener")?;
@@ -82,17 +84,44 @@ async fn run() -> Result<(), &'static str> {
             let (queue, sequencer, directory) = databases
                 .gateway_backend()
                 .map_err(|_| "open gateway storage")?;
-            let driver = Driver::new(
-                Gateway::new(
-                    queue,
-                    sequencer,
-                    DirectoryDevices(directory),
-                    PasskeyAccounts(sessions),
-                    Limits::default(),
-                ),
-                Arc::new(SystemClock),
-                Settings::default(),
+            let mut gateway = Gateway::new(
+                queue,
+                sequencer,
+                DirectoryDevices(directory),
+                PasskeyAccounts(sessions),
+                Limits::default(),
             );
+            let push = if let Some(vapid) = vapid {
+                let db =
+                    rusqlite::Connection::open(&config.queue_db).map_err(|_| "open push store")?;
+                let store = Store::new(db);
+                gateway.set_push_settings(Box::new(store.clone()));
+                Some(Arc::new(WebPush(store, vapid)))
+            } else {
+                None
+            };
+            let driver = Driver::new(gateway, Arc::new(SystemClock), Settings::default());
+            if let Some(provider) = push {
+                let gateway = driver.gateway().clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(1));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        interval.tick().await;
+                        let gateway = gateway.clone();
+                        let provider = provider.clone();
+                        let tick = tokio::task::spawn_blocking(move || {
+                            provider.0.tick(&SystemClock, provider.as_ref(), |device| {
+                                gateway.lock().ok()?.push_online(device).ok()
+                            })
+                        })
+                        .await;
+                        if !matches!(tick, Ok(Ok(()))) {
+                            tracing::warn!("push worker failed");
+                        }
+                    }
+                });
+            }
             let (socket, transport) = websocket::websocket(GATEWAY_BACKLOG);
             (
                 router.merge(auth).merge(socket),
