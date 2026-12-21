@@ -7,7 +7,7 @@ use sovra_sequencer::{
 /// Applied by the server to its metadata database.
 pub const SCHEMA: &str = include_str!("../migrations/002_sequencer.sql");
 pub const REGISTRY_SCHEMA: &str = include_str!("../migrations/003_registered_leaves.sql");
-pub const DEPARTING_SCHEMA: &str = include_str!("../migrations/007_departing_leaves.sql");
+pub const DEPARTING_SCHEMA: &str = include_str!("../migrations/008_departing_leaves.sql");
 
 /// Trusted registration code provisions an approved device through its own
 /// metadata connection. The wire sequencer exposes no registration method.

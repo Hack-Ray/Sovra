@@ -130,7 +130,7 @@ fn durable_device(world: &mut ScenarioWorld) {
     let dir = tempfile::tempdir().unwrap();
     let connection = rusqlite::Connection::open(dir.path().join("metadata.db")).unwrap();
     connection
-        .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 8;")
+        .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 9;")
         .unwrap();
     connection
         .execute_batch(sovra_directory_sqlite::SCHEMA)

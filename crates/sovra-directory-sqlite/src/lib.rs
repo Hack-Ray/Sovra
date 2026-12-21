@@ -17,7 +17,7 @@ use sovra_protocol::DeviceId;
 pub use activity::{ClearedBacklog, Reminder, Review};
 
 pub const SCHEMA: &str = include_str!("../migrations/004_directory.sql");
-pub const ACTIVITY_SCHEMA: &str = include_str!("../migrations/008_device_activity.sql");
+pub const ACTIVITY_SCHEMA: &str = include_str!("../migrations/009_device_activity.sql");
 
 /// Other metadata that must change in the same transaction as a device record.
 /// An error rolls the whole operation back.
@@ -54,7 +54,7 @@ impl SqliteDirectory {
             sql(connection.pragma_query_value(None, "application_id", |row| row.get(0)))?;
         let version: i32 =
             sql(connection.pragma_query_value(None, "user_version", |row| row.get(0)))?;
-        if role != 0x5356_4D44 || version != 8 {
+        if role != 0x5356_4D44 || version != 9 {
             return Err(DirectoryError);
         }
         sql(connection.pragma_update(None, "foreign_keys", true))?;

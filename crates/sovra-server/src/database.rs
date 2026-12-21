@@ -101,6 +101,7 @@ impl Databases {
                 sovra_directory_sqlite::SCHEMA,
                 include_str!("../migrations/metadata/005_passkeys.sql"),
                 registry::QUEUE_REVOCATIONS_SCHEMA,
+                include_str!("../migrations/metadata/007_multiple_passkeys.sql"),
                 sovra_sequencer_sqlite::DEPARTING_SCHEMA,
                 sovra_directory_sqlite::ACTIVITY_SCHEMA,
             ],
@@ -677,52 +678,124 @@ mod tests {
         assert_eq!(registered, 1);
     }
 
+    /// A metadata database as version 5 or 6 left it, holding two accounts.
+    fn metadata_with_passkeys(path: &Path, version: i32) {
+        let old = Connection::open(path).unwrap();
+        let mut schema = vec![
+            include_str!("../migrations/metadata/001_init.sql"),
+            sovra_sequencer_sqlite::SCHEMA,
+            sovra_sequencer_sqlite::REGISTRY_SCHEMA,
+            sovra_directory_sqlite::SCHEMA,
+            include_str!("../migrations/metadata/005_passkeys.sql"),
+        ];
+        if version == 6 {
+            schema.push(registry::QUEUE_REVOCATIONS_SCHEMA);
+        }
+        for statements in schema {
+            old.execute_batch(statements).unwrap();
+        }
+        old.pragma_update(None, "user_version", version).unwrap();
+        for n in [1_u8, 2] {
+            old.execute(
+                "INSERT INTO passkey_account VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![[n; 16], [n + 10; 16], [n + 20], format!("{{\"n\":{n}}}")],
+            )
+            .unwrap();
+        }
+    }
+
+    type PasskeyRow = ([u8; 16], [u8; 16], Vec<u8>, String);
+
+    fn passkey_rows(path: &Path, from: &str) -> Vec<PasskeyRow> {
+        Connection::open(path)
+            .unwrap()
+            .prepare(&format!(
+                "SELECT login_id, account_id, credential_id, credential FROM {from} ORDER BY login_id"
+            ))
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     #[test]
-    fn metadata_v5_upgrade_preserves_passkeys_and_queue_schema() {
+    fn passkeys_survive_the_upgrade_to_several_per_account() {
+        for version in [5, 6] {
+            let dir = tempfile::tempdir().unwrap();
+            let meta = dir.path().join("metadata.db");
+            let queue = dir.path().join("queue.db");
+            drop(Databases::open(&dir.path().join("other-metadata.db"), &queue).unwrap());
+            let queue_version = pragma_i64(&queue, "user_version");
+            metadata_with_passkeys(&meta, version);
+            let before = passkey_rows(&meta, "passkey_account");
+            assert_eq!(before.len(), 2);
+
+            drop(Databases::open(&meta, &queue).unwrap());
+            drop(Databases::open(&meta, &queue).unwrap());
+
+            assert_eq!(
+                pragma_i64(&meta, "user_version"),
+                i64::from(sovra_server::METADATA_SCHEMA_VERSION)
+            );
+            assert_eq!(pragma_i64(&queue, "user_version"), queue_version);
+            assert_eq!(
+                passkey_rows(
+                    &meta,
+                    "passkey_account JOIN passkey_credential USING (account_id)"
+                ),
+                before
+            );
+            let current = Connection::open(&meta).unwrap();
+            let count = |sql: &str| {
+                current
+                    .query_row(sql, [], |row| row.get::<_, i64>(0))
+                    .unwrap()
+            };
+            assert_eq!(
+                count("SELECT count(DISTINCT passkey_id) FROM passkey_credential"),
+                2
+            );
+            assert_eq!(count("SELECT count(created_at) FROM passkey_credential"), 0);
+            assert_eq!(count("SELECT count(*) FROM pragma_foreign_key_check"), 0);
+            assert_eq!(count("SELECT count(*) FROM queue_revocations"), 0);
+            assert_eq!(
+                count("SELECT count(*) FROM sqlite_schema WHERE name = 'passkey_account_v6'"),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_passkey_upgrade_leaves_the_old_version_usable() {
         let dir = tempfile::tempdir().unwrap();
         let meta = dir.path().join("metadata.db");
         let queue = dir.path().join("queue.db");
-        drop(Databases::open(&dir.path().join("other-metadata.db"), &queue).unwrap());
-        let queue_version = pragma_i64(&queue, "user_version");
-        let old = Connection::open(&meta).unwrap();
-        old.execute_batch(include_str!("../migrations/metadata/001_init.sql"))
+        metadata_with_passkeys(&meta, 6);
+        let before = passkey_rows(&meta, "passkey_account");
+        // The index is created after both tables exist and accounts are copied.
+        let blocker = Connection::open(&meta).unwrap();
+        blocker
+            .execute_batch("CREATE TABLE passkey_credential_by_account (x INTEGER)")
             .unwrap();
-        old.execute_batch(sovra_sequencer_sqlite::SCHEMA).unwrap();
-        old.execute_batch(sovra_sequencer_sqlite::REGISTRY_SCHEMA)
-            .unwrap();
-        old.execute_batch(sovra_directory_sqlite::SCHEMA).unwrap();
-        old.execute_batch(include_str!("../migrations/metadata/005_passkeys.sql"))
-            .unwrap();
-        old.pragma_update(None, "user_version", 5).unwrap();
-        old.execute(
-            "INSERT INTO passkey_account VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![[1_u8; 16], [2_u8; 16], [3_u8], "{}"],
-        )
-        .unwrap();
-        drop(old);
 
+        assert!(Databases::open(&meta, &queue).is_err());
+
+        assert_eq!(pragma_i64(&meta, "user_version"), 6);
+        assert_eq!(passkey_rows(&meta, "passkey_account"), before);
+        blocker
+            .execute_batch("DROP TABLE passkey_credential_by_account")
+            .unwrap();
         drop(Databases::open(&meta, &queue).unwrap());
-
         assert_eq!(
-            pragma_i64(&meta, "user_version"),
-            i64::from(sovra_server::METADATA_SCHEMA_VERSION)
+            passkey_rows(
+                &meta,
+                "passkey_account JOIN passkey_credential USING (account_id)"
+            ),
+            before
         );
-        assert_eq!(pragma_i64(&queue, "user_version"), queue_version);
-        let current = Connection::open(&meta).unwrap();
-        let credential: Vec<u8> = current
-            .query_row(
-                "SELECT credential_id FROM passkey_account WHERE login_id = ?1",
-                [[1_u8; 16]],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(credential, [3]);
-        let pending: usize = current
-            .query_row("SELECT count(*) FROM queue_revocations", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(pending, 0);
     }
 
     #[test]
@@ -762,6 +835,107 @@ mod tests {
             )
             .unwrap();
         assert!(fresh);
+    }
+
+    #[test]
+    fn metadata_v7_upgrade_preserves_passkeys_and_devices_or_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("metadata.db");
+        let queue = dir.path().join("queue.db");
+        metadata_with_passkeys(&meta, 6);
+        let old = Connection::open(&meta).unwrap();
+        old.execute_batch(include_str!(
+            "../migrations/metadata/007_multiple_passkeys.sql"
+        ))
+        .unwrap();
+        old.pragma_update(None, "user_version", 7).unwrap();
+        // The first account has a second passkey and owns a persona with two
+        // devices; one is in a group, the other awaits queue cleanup.
+        old.execute_batch(
+            "INSERT INTO passkey_credential
+                 SELECT X'63', randomblob(16), account_id, '{\"n\":99}', 1700000000
+                 FROM passkey_account ORDER BY login_id LIMIT 1;
+             INSERT INTO directory_personas
+                 SELECT zeroblob(16), account_id
+                 FROM passkey_account ORDER BY login_id LIMIT 1;
+             INSERT INTO directory_device_ids VALUES
+                 (X'00000000000000000000000000000001', zeroblob(16)),
+                 (X'00000000000000000000000000000002', zeroblob(16));
+             INSERT INTO directory_events VALUES (zeroblob(16), zeroblob(8), X'01');
+             INSERT INTO directory_packages VALUES
+                 (X'00000000000000000000000000000001', zeroblob(16), 1, X'02', zeroblob(64));
+             INSERT INTO sequencer_registered_leaves VALUES
+                 (X'00000000000000000000000000000001', 0);
+             INSERT INTO groups VALUES (zeroblob(16), 42);
+             INSERT INTO group_leaves VALUES
+                 (zeroblob(16), X'00000000000000000000000000000001', 0);
+             INSERT INTO queue_revocations (device_id) VALUES
+                 (X'00000000000000000000000000000002');",
+        )
+        .unwrap();
+        let contents = || {
+            [
+                "passkey_account",
+                "passkey_credential",
+                "directory_personas",
+                "directory_device_ids",
+                "directory_events",
+                "directory_packages",
+                "sequencer_registered_leaves",
+                "groups",
+                "group_leaves",
+                "queue_revocations",
+            ]
+            .map(|table| {
+                let mut statement = old
+                    .prepare(&format!("SELECT * FROM {table} ORDER BY 1, 2"))
+                    .unwrap();
+                let columns = statement.column_count();
+                let rows = statement
+                    .query_map([], |row| {
+                        (0..columns)
+                            .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert!(!rows.is_empty(), "{table}");
+                (table, rows)
+            })
+        };
+        let count = |sql: &str| old.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        let before = contents();
+
+        // Version 9 fails after version 8 was applied: both are undone.
+        old.execute_batch("CREATE TABLE device_reminders_by_device (x INTEGER)")
+            .unwrap();
+        assert!(Databases::open(&meta, &queue).is_err());
+        assert_eq!(pragma_i64(&meta, "user_version"), 7);
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM sqlite_schema
+                 WHERE name IN ('group_departing_leaves', 'device_activity')"
+            ),
+            0
+        );
+        assert_eq!(contents(), before);
+        old.execute_batch("DROP TABLE device_reminders_by_device")
+            .unwrap();
+
+        let mut db = Databases::open(&meta, &queue).unwrap();
+        assert_eq!(pragma_i64(&meta, "user_version"), 9);
+        assert_eq!(contents(), before);
+        assert_eq!(count("SELECT count(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(count("SELECT count(*) FROM group_departing_leaves"), 0);
+        db.review_devices();
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM device_activity
+                 WHERE state = 'active' AND last_seen_at >= unixepoch() - 60"
+            ),
+            2
+        );
     }
 
     #[test]

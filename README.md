@@ -42,7 +42,11 @@ passkey 驗證使用 OpenSSL。建置需要 OpenSSL 開發套件與 `pkg-config`
 
 ### passkey 路由
 
-同時設定 `SOVRA_WEBAUTHN_RP_ID` 與 `SOVRA_WEBAUTHN_ORIGIN` 才會啟用。註冊與登入各有依來源 IP 與全域的速率限制，超過時回 429 與 `Retry-After`。限制與狀態存在單一程序的記憶體中，重啟後歸零。
+同時設定 `SOVRA_WEBAUTHN_RP_ID` 與 `SOVRA_WEBAUTHN_ORIGIN` 才會啟用。登入使用可被發現的 passkey，不需輸入代號。登入後可在設定頁新增、列出與移除 passkey，每個帳號最多 10 把且至少保留一把。端點見 [裝置目錄與 passkey](docs/device-directory.md)。
+
+升級到中繼資料庫 v9 會保留既有帳號、passkey 與裝置。升級失敗時資料維持原本的版本。升級成功後舊版伺服器無法開啟該資料庫，請先停止伺服器並備份中繼資料庫再升級。備份保留少於 7 天。
+
+註冊、登入與 passkey 管理各有依來源 IP 與全域的速率限制，超過時回 429 與 `Retry-After`。限制與狀態存在單一程序的記憶體中，重啟後歸零。
 
 預設以 TCP 連線位址辨識來源。放在反向代理或 Cloudflare 後面時，所有使用者會算成同一個來源，需設定 `SOVRA_CLIENT_IP_HEADER`（Cloudflare 用 `cf-connecting-ip`）。伺服器會直接相信這個標頭，只有在用戶端無法繞過代理連到伺服器、且代理會覆寫該標頭時才可設定。
 

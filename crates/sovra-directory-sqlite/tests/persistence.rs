@@ -38,7 +38,7 @@ impl TestDb {
             .pragma_update(None, "journal_mode", "WAL")
             .unwrap();
         connection
-            .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 8;")
+            .execute_batch("PRAGMA application_id = 0x53564D44; PRAGMA user_version = 9;")
             .unwrap();
         connection.execute_batch(SCHEMA).unwrap();
         connection.execute_batch(ACTIVITY_SCHEMA).unwrap();
@@ -635,7 +635,11 @@ fn a_device_revoked_before_the_upgrade_is_not_the_surviving_device() {
 #[test]
 fn older_metadata_schemas_are_refused() {
     let db = TestDb::new();
-    let connection = Connection::open(&db.path).unwrap();
-    connection.pragma_update(None, "user_version", 7).unwrap();
-    assert!(SqliteDirectory::new(connection).is_err());
+    for version in [7, 8] {
+        let connection = Connection::open(&db.path).unwrap();
+        connection
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        assert!(SqliteDirectory::new(connection).is_err());
+    }
 }

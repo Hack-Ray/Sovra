@@ -1,15 +1,20 @@
 <script lang="ts">
   interface Props {
     ready: boolean;
+    canRegister: boolean;
     busy: boolean;
+    autofill: boolean;
     hasHandle: boolean;
     signedIn: boolean;
     feedback: { role: "alert" | "status"; text: string } | null;
     register: () => Promise<void>;
     signIn: () => Promise<void>;
+    signInWithOther: () => Promise<void>;
   }
 
-  const { ready, busy, hasHandle, signedIn, feedback, register, signIn }: Props = $props();
+  const {
+    ready, canRegister, busy, autofill, hasHandle, signedIn, feedback, register, signIn, signInWithOther,
+  }: Props = $props();
 </script>
 
 <section aria-labelledby="passkey-title" aria-busy={busy}>
@@ -19,12 +24,27 @@
   {#if signedIn}
     <a href="#/chats">返回對話列表</a>
   {:else}
-    <button class:primary={hasHandle} type="button" disabled={!ready || !hasHandle} onclick={signIn}>
+    {#if autofill}
+      <label for="passkey-autofill">從瀏覽器建議中選擇 Passkey</label>
+      <input
+        id="passkey-autofill"
+        autocomplete="username webauthn"
+        aria-describedby="passkey-autofill-hint"
+      />
+      <p id="passkey-autofill-hint">點選欄位後選擇 Passkey，不需輸入文字。</p>
+    {/if}
+    <button class="primary" type="button" disabled={!ready} onclick={signIn}>
       使用 Passkey 登入
     </button>
-    <button class:primary={!hasHandle} type="button" disabled={!ready || hasHandle} onclick={register}>
+    {#if hasHandle}
+      <button type="button" disabled={!ready} onclick={signInWithOther}>使用其他 Passkey 登入</button>
+    {/if}
+    <button type="button" disabled={!canRegister} onclick={register}>
       使用 Passkey 註冊
     </button>
+    {#if !hasHandle}
+      <p>第一次使用 Sovra 才需要註冊。已有帳號時請直接登入。</p>
+    {/if}
   {/if}
 
   {#if feedback}
@@ -57,6 +77,20 @@
   p {
     color: var(--fg-muted);
     line-height: 1.55;
+  }
+
+  label {
+    font-weight: 600;
+  }
+
+  input {
+    min-height: 2.75rem;
+    padding: 0.625rem 0.75rem;
+    border: 1px solid var(--border-strong);
+    border-radius: 0.5rem;
+    background: var(--surface);
+    color: var(--fg);
+    font: inherit;
   }
 
   button,

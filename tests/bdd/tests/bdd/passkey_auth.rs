@@ -16,6 +16,7 @@ use webauthn_authenticator_rs::{
 };
 
 mod directory;
+mod passkeys;
 
 const ORIGIN: &str = "https://sovra.test";
 
@@ -24,6 +25,7 @@ pub struct PasskeyWorld {
     client: Option<Client>,
     directory: Option<directory::Fixture>,
     gateway: Option<directory::GatewayHarness>,
+    passkeys: Option<passkeys::Fixture>,
 }
 
 impl fmt::Debug for PasskeyWorld {
@@ -34,12 +36,71 @@ impl fmt::Debug for PasskeyWorld {
     }
 }
 
+/// The software authenticator cannot store discoverable credentials itself.
+/// This wrapper remembers what one would: its credential and user handle.
+struct Authenticator {
+    device: WebauthnAuthenticator<SoftPasskey>,
+    credential: Value,
+    user_handle: Value,
+}
+
+impl Default for Authenticator {
+    fn default() -> Self {
+        Self {
+            device: WebauthnAuthenticator::new(SoftPasskey::new(true)),
+            credential: Value::Null,
+            user_handle: Value::Null,
+        }
+    }
+}
+
+impl Authenticator {
+    fn create(&mut self, options: &Value) -> Value {
+        let mut options = options.clone();
+        let selection = &mut options["publicKey"]["authenticatorSelection"];
+        assert_eq!(selection["residentKey"], "required");
+        assert_eq!(selection["requireResidentKey"], true);
+        assert_eq!(selection["userVerification"], "required");
+        selection["requireResidentKey"] = json!(false);
+        self.user_handle = options["publicKey"]["user"]["id"].clone();
+        let created = self
+            .device
+            .do_registration(
+                Url::parse(ORIGIN).unwrap(),
+                serde_json::from_value(options).unwrap(),
+            )
+            .unwrap();
+        self.credential = json!({ "type": "public-key", "id": created.id });
+        json!(created)
+    }
+
+    fn get(&mut self, options: &Value) -> Value {
+        let mut options = options.clone();
+        assert_eq!(options["publicKey"]["userVerification"], "required");
+        let allowed = options["publicKey"]["allowCredentials"].as_array().unwrap();
+        assert!(
+            allowed.is_empty() || allowed.iter().any(|c| c["id"] == self.credential["id"]),
+            "this passkey is not allowed"
+        );
+        options["publicKey"]["allowCredentials"] = json!([self.credential]);
+        let mut assertion = json!(self
+            .device
+            .do_authentication(
+                Url::parse(ORIGIN).unwrap(),
+                serde_json::from_value(options).unwrap(),
+            )
+            .unwrap());
+        assertion["response"]["userHandle"] = self.user_handle.clone();
+        assertion
+    }
+}
+
 struct Client {
     _dir: tempfile::TempDir,
     metadata: PathBuf,
     router: Router,
     sessions: Sessions,
-    authenticator: WebauthnAuthenticator<SoftPasskey>,
+    authenticator: Authenticator,
     login: String,
     assertion: Option<Value>,
     session: Option<Value>,
@@ -69,6 +130,9 @@ impl Client {
             sovra_sequencer_sqlite::REGISTRY_SCHEMA,
             sovra_directory_sqlite::SCHEMA,
             sovra_server::registry::QUEUE_REVOCATIONS_SCHEMA,
+            include_str!(
+                "../../../../crates/sovra-server/migrations/metadata/007_multiple_passkeys.sql"
+            ),
             sovra_sequencer_sqlite::DEPARTING_SCHEMA,
             sovra_directory_sqlite::ACTIVITY_SCHEMA,
         ] {
@@ -82,7 +146,7 @@ impl Client {
             metadata,
             router,
             sessions,
-            authenticator: WebauthnAuthenticator::new(SoftPasskey::new(true)),
+            authenticator: Authenticator::default(),
             login: String::new(),
             assertion: None,
             session: None,
@@ -127,13 +191,7 @@ impl Client {
             .request("POST", "/auth/register/start", None, None)
             .await;
         assert_eq!(status, StatusCode::OK);
-        let credential = self
-            .authenticator
-            .do_registration(
-                Url::parse(ORIGIN).unwrap(),
-                serde_json::from_value(options["options"].clone()).unwrap(),
-            )
-            .unwrap();
+        let credential = self.authenticator.create(&options["options"]);
         let (status, response) = self
             .request(
                 "POST",
@@ -148,8 +206,9 @@ impl Client {
         let stored_account: String = rusqlite::Connection::open(&self.metadata)
             .unwrap()
             .query_row(
-                "SELECT lower(hex(account_id)) FROM passkey_account",
-                [],
+                "SELECT lower(hex(account_id)) FROM passkey_account
+                 WHERE lower(hex(login_id)) = ?1",
+                [self.login.replace('-', "")],
                 |row| row.get(0),
             )
             .unwrap();
@@ -172,13 +231,7 @@ impl Client {
             )
             .await;
         assert_eq!(status, StatusCode::OK);
-        let credential = self
-            .authenticator
-            .do_authentication(
-                Url::parse(ORIGIN).unwrap(),
-                serde_json::from_value(options["options"].clone()).unwrap(),
-            )
-            .unwrap();
+        let credential = self.authenticator.get(&options["options"]);
         let assertion = json!({ "flow": options["flow"], "credential": credential });
         let (status, response) = self
             .request("POST", "/auth/login/finish", Some(assertion.clone()), None)
