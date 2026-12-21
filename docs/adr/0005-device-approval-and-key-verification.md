@@ -51,6 +51,11 @@
 - 一般訊息的寄件裝置須存在於群組名單與 leaf 登錄表。名單內但未登錄的裝置回傳 `UnregisteredSender`，收件清單只列出仍登錄的其他成員。SQLite 在同一讀取交易檢查群組與 leaf 登錄。
 - 撤銷後，有效成員仍可提交 MLS Remove。該 commit 完成前，撤銷裝置仍持有先前的 epoch 金鑰。遞送與續傳須檢查最新裝置狀態，並依 ADR-0002 清理待收紀錄。
 
+## 補充（#56，中繼資料庫 v2 的 leaf 登錄）
+
+- [維護者已確認](https://github.com/Hack-Ray/Sovra/issues/56#issuecomment-7790710511)當時尚未正式部署，沒有需要保留的中繼資料庫 v2，因此不回填 `sequencer_registered_leaves`，也不為此新增 migration。
+- 從 v2 升級後，leaf 登錄表可能為空。伺服器不得僅憑群組名單自行登錄裝置，也不得從登錄缺漏推定裝置已撤銷。
+
 ## 補充（#6，MLS 裝置識別）
 
 - 目錄中的 MLS 1.0 KeyPackage 使用 `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`。BasicCredential 的 identity 是 DeviceId 的 16 位元組大端序值。leaf 的 Ed25519 公鑰必須等於該裝置在核准鏈中的簽章公鑰。設定檔名稱不構成身分證明。
